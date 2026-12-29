@@ -409,6 +409,14 @@ pub trait InteractBackend {
     /// Returns a descriptive error string when the device read fails.
     fn read_screen(&mut self) -> Result<RawScreen, String>;
 
+    /// Reads the current display size in the orientation the screen has now.
+    ///
+    /// Used to place directional swipes and scrolls when no snapshot is active. Defaults to
+    /// `None` for drivers that cannot answer without a full screen read.
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        None
+    }
+
     /// Taps the given coordinates.
     ///
     /// # Errors

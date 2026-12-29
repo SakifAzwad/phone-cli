@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::{
-    active_or_default_screen, active_screen_size, is_url_target, map_interact_error,
+    active_screen_size, gesture_screen_size, is_url_target, map_interact_error,
     open_local_live_device, resolve_app_target, scroll_points_for_direction, single_quote_sh,
     swipe_points_for_direction,
 };
@@ -1637,7 +1637,7 @@ pub fn execute_live_action_on_engine<B: InteractBackend>(
             duration_ms,
         } => execute_live_swipe_coords(engine, *start, *end, *duration_ms),
         LiveAction::Scroll { direction, amount } => {
-            let screen = active_or_default_screen(engine);
+            let screen = gesture_screen_size(engine);
             let (start, end) = scroll_points_for_direction(*direction, screen, *amount);
             engine
                 .swipe(start, end, DEFAULT_SCROLL_DURATION_MS)
@@ -1793,7 +1793,7 @@ fn execute_live_swipe_directed<B: InteractBackend>(
     amount: f64,
     duration_ms: u32,
 ) -> Result<LiveActionOutcome, CliError> {
-    let screen = active_or_default_screen(engine);
+    let screen = gesture_screen_size(engine);
     let (start, end) = swipe_points_for_direction(direction, screen, amount);
     engine
         .swipe(start, end, duration_ms)

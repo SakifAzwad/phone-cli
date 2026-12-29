@@ -799,6 +799,25 @@ impl InteractBackend for LocalAdbBackend {
         })
     }
 
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        if let Some(dex) = self.ensure_dex() {
+            match dex.display() {
+                Ok(size) => return Some(size),
+                Err(err) => {
+                    let _ = self.drop_dex_on_transport_err(&err);
+                }
+            }
+        }
+        match &self.transport {
+            AdbTransportMode::System(client) => client.current_display_size().ok(),
+            AdbTransportMode::Direct { .. } => self
+                .ensure_direct_session()
+                .ok()?
+                .current_display_size()
+                .ok(),
+        }
+    }
+
     fn tap(&mut self, point: Point) -> Result<(), String> {
         if point.x >= 0 && point.y >= 0 {
             if let Some(dex) = self.ensure_dex() {
@@ -4102,6 +4121,11 @@ impl InteractBackend for LocalEngineBackend {
         Ok(hybrid.fusion.screen)
     }
 
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        self.check_active_lease().ok()?;
+        self.inner.current_screen_size()
+    }
+
     fn tap(&mut self, point: Point) -> Result<(), String> {
         self.check_active_lease()?;
         self.inner.tap(point)
@@ -4365,6 +4389,16 @@ impl InteractBackend for BoxedLocalBackend {
             Self::Vphone(b) => b.read_screen(),
             Self::X86sim(b) => b.read_screen(),
             Self::MacOs(b) => b.read_screen(),
+        }
+    }
+
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        match self {
+            Self::Android(b) => b.current_screen_size(),
+            Self::Ios(b) => b.current_screen_size(),
+            Self::Vphone(b) => b.current_screen_size(),
+            Self::X86sim(b) => b.current_screen_size(),
+            Self::MacOs(b) => b.current_screen_size(),
         }
     }
 
@@ -4904,7 +4938,6 @@ pub fn execute_engine_swipe<B: InteractBackend>(
     engine: &mut InteractEngine<B>,
     spec: &SwipeSpec,
 ) -> Result<CommandOutput, CliError> {
-    let screen = active_or_default_screen(engine);
     let (start, end, duration_ms, desc) = match spec {
         SwipeSpec::Coords {
             start,
@@ -4923,6 +4956,7 @@ pub fn execute_engine_swipe<B: InteractBackend>(
             direction,
             duration_ms,
         } => {
+            let screen = gesture_screen_size(engine);
             let (s, e) = swipe_points_for_direction(*direction, screen, 0.65);
             (s, e, *duration_ms, direction.as_str().to_string())
         }
@@ -4951,7 +4985,7 @@ pub fn execute_engine_scroll<B: InteractBackend>(
     direction: Direction,
     amount: f64,
 ) -> Result<CommandOutput, CliError> {
-    let screen = active_or_default_screen(engine);
+    let screen = gesture_screen_size(engine);
     let (start, end) = scroll_points_for_direction(direction, screen, amount);
     engine
         .swipe(start, end, DEFAULT_SCROLL_DURATION_MS)
@@ -5023,10 +5057,21 @@ pub(crate) fn active_screen_size<B: InteractBackend>(
         .filter(|s| s.width > 0 && s.height > 0)
 }
 
-pub(crate) fn active_or_default_screen<B: InteractBackend>(
-    engine: &InteractEngine<B>,
+/// Screen size used to place directional swipes and scrolls.
+///
+/// Every action drops the active snapshot, so a second scroll in a row has no snapshot to take the
+/// size from. Asks the device then, and assumes a platform default only when it cannot answer.
+pub(crate) fn gesture_screen_size<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
 ) -> ScreenSize {
     if let Some(size) = active_screen_size(engine) {
+        return size;
+    }
+    if let Some(size) = engine
+        .backend_mut()
+        .current_screen_size()
+        .filter(|s| s.width > 0 && s.height > 0)
+    {
         return size;
     }
     match engine.platform() {

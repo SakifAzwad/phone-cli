@@ -65,6 +65,8 @@ fn s(slice: &[&str]) -> Vec<String> {
 
 #[derive(Debug, Default)]
 struct MockBackend {
+    device_size: Option<ScreenSize>,
+    size_reads: usize,
     platform: Option<Platform>,
     reads: usize,
     taps: Vec<Point>,
@@ -138,11 +140,16 @@ impl InteractBackend for MockBackend {
     fn read_screen(&mut self) -> Result<RawScreen, String> {
         self.reads += 1;
         Ok(RawScreen {
-            size: Some(ScreenSize::new(1080, 2400)),
+            size: Some(self.device_size.unwrap_or(ScreenSize::new(1080, 2400))),
             app: Some(self.app_name.clone()),
             elements: self.screen_elements.clone(),
             formatted: None,
         })
+    }
+
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        self.size_reads += 1;
+        self.device_size
     }
 
     fn tap(&mut self, point: Point) -> Result<(), String> {
@@ -636,6 +643,57 @@ fn engine_swipe_scroll_press_and_open_dispatch_correctly() {
     assert_eq!(engine.backend().swipes[0].2, 250);
     assert_eq!(engine.backend().keys, vec!["home", "back"]);
     assert_eq!(engine.backend().opened, vec!["com.android.settings"]);
+}
+
+#[test]
+fn repeated_scrolls_and_swipes_stay_on_the_real_screen() {
+    // A 1080x2400 phone held sideways, and a smaller 720x1600 phone.
+    for size in [ScreenSize::new(2400, 1080), ScreenSize::new(720, 1600)] {
+        let mut engine = InteractEngine::new(MockBackend {
+            device_size: Some(size),
+            ..MockBackend::sample_android()
+        });
+        let _ = execute_engine_snapshot(&mut engine, false).expect("snap");
+        execute_engine_scroll(&mut engine, Direction::Down, 0.6).expect("scroll with snapshot");
+        assert_eq!(engine.backend().size_reads, 0, "a snapshot has the size");
+
+        execute_engine_scroll(&mut engine, Direction::Down, 0.6).expect("scroll without snapshot");
+        execute_engine_swipe(
+            &mut engine,
+            &SwipeSpec::Directed {
+                direction: Direction::Up,
+                duration_ms: 300,
+            },
+        )
+        .expect("swipe without snapshot");
+
+        let swipes = &engine.backend().swipes;
+        assert_eq!(swipes.len(), 3);
+        assert_eq!(swipes[0], swipes[1], "same scroll, same place on {size:?}");
+        for (start, end, _) in swipes {
+            for point in [start, end] {
+                assert!((0..i32::try_from(size.width).unwrap()).contains(&point.x));
+                assert!((0..i32::try_from(size.height).unwrap()).contains(&point.y));
+            }
+        }
+    }
+}
+
+#[test]
+fn coordinate_swipe_does_not_read_the_screen_size() {
+    let mut engine = InteractEngine::new(MockBackend::sample_android());
+    let (start, end) = (Point { x: 10, y: 900 }, Point { x: 10, y: 100 });
+    execute_engine_swipe(
+        &mut engine,
+        &SwipeSpec::Coords {
+            start,
+            end,
+            duration_ms: 300,
+        },
+    )
+    .expect("swipe");
+    assert_eq!(engine.backend().size_reads, 0);
+    assert_eq!(engine.backend().swipes, vec![(start, end, 300)]);
 }
 
 #[test]

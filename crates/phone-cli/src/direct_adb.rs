@@ -29,10 +29,10 @@ use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use lusor_drivers::adb::{
     android_permission_prompt_type_error, classify_android_form_factor,
-    is_android_permission_prompt, parse_foreground_activity, parse_foreground_package,
-    parse_pm_path_installed, parse_pm_uninstall_succeeded, validate_open_url,
-    validate_package_name, validate_text, AdbConnection, AdbDevice, AdbDeviceState, DeviceOs,
-    FormFactor, ANDROID_FOREGROUND_COMMAND,
+    is_android_permission_prompt, parse_current_display_size, parse_foreground_activity,
+    parse_foreground_package, parse_pm_path_installed, parse_pm_uninstall_succeeded,
+    validate_open_url, validate_package_name, validate_text, AdbConnection, AdbDevice,
+    AdbDeviceState, DeviceOs, FormFactor, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
 };
 use lusor_drivers::interact::{InteractElement, RawScreen};
 use lusor_drivers::uiautomator::{parse_uiautomator_hierarchy, ScreenSize};
@@ -3278,6 +3278,16 @@ impl DirectAdbSession {
         parse_wm_size_output(&out).ok_or_else(|| {
             DirectAdbError::Protocol(format!("failed to parse `wm size` output: {}", out.trim()))
         })
+    }
+
+    /// Reads the default display size in its current orientation, falling back to [`Self::wm_size`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError`] on stream failure or when neither reply has a usable size.
+    pub fn current_display_size(&mut self) -> Result<ScreenSize, DirectAdbError> {
+        let out = self.shell(ANDROID_DISPLAY_SIZE_COMMAND)?;
+        parse_current_display_size(&out).map_or_else(|| self.wm_size(), Ok)
     }
 
     /// Probes Android device form factor and OS variant over shell.
