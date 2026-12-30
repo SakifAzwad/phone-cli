@@ -43,7 +43,7 @@ use crate::backend::{
     active_or_default_screen, active_screen_size, attach_snapshot_screenshot,
     execute_engine_long_tap, execute_engine_open, execute_engine_press, execute_engine_scroll,
     execute_engine_swipe, execute_engine_tap, execute_engine_type, finalize_screenshot_output,
-    format_snapshot_output, map_interact_error, open_warm_local_target,
+    format_snapshot_with_labels, map_interact_error, open_warm_local_target,
     resolve_warm_local_identity,
 };
 use crate::cli::{
@@ -107,6 +107,10 @@ const FORBIDDEN_BINARY_OVERRIDE_KEYS: &[&str] = &[
 
 /// Device backend held warm inside a daemon session actor thread.
 pub(crate) trait WarmDeviceBackend: InteractBackend {
+    fn label_parents(&self) -> &[usize] {
+        &[]
+    }
+
     /// Short driver name (`"android-dex"`, `"adb"`, `"native"`, `"wda"`, `"vphone"`, `"x86sim"`).
     fn driver_name(&self) -> &'static str;
 
@@ -2960,7 +2964,13 @@ fn execute_warm_snapshot_or_read(
         None
     };
 
-    let mut out = format_snapshot_output(&screen, interactive, format, include_markdown_field);
+    let mut out = format_snapshot_with_labels(
+        &screen,
+        interactive,
+        format,
+        include_markdown_field,
+        session.engine.backend().inner.label_parents(),
+    );
     attach_hybrid_vision_metadata(&mut out, read_mode, hybrid_summary.as_ref());
 
     let screenshot_base64 = if include_screenshot {

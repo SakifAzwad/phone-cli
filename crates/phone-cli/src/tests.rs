@@ -1583,6 +1583,214 @@ fn load_skill_markdown_prefers_env_dir_over_candidates_and_falls_back_to_builtin
     assert!(from_builtin.source_dir.is_none());
 }
 
+fn label_snapshot(xml: &str) -> (SnapshotScreen, Vec<usize>) {
+    let (mut raw, labels) =
+        crate::backend::android_xml_screen(xml, Some(ScreenSize::new(400, 800)));
+    for (idx, el) in raw.elements.iter_mut().enumerate() {
+        el.r#ref = Some(format!("e{idx}"));
+    }
+    (
+        SnapshotScreen {
+            seq: 1,
+            size: raw.size,
+            app: raw.app,
+            elements: raw.elements,
+            formatted: raw.formatted,
+        },
+        labels,
+    )
+}
+
+#[test]
+fn wrapped_label_uses_one_inert_child_and_preserves_the_control() {
+    let (screen, labels) = label_snapshot(
+        r#"<hierarchy>
+        <node class="android.widget.FrameLayout" bounds="[0,0][400,800]">
+            <node class="android.view.View" clickable="true" enabled="true" bounds="[10,10][110,50]">
+                <node class="android.widget.TextView" text="東京 🍜" enabled="true" bounds="[10,10][110,50]" />
+            </node>
+            <node class="android.view.View" resource-id="id/chip" clickable="true" enabled="true" checked="true" selected="true" bounds="[110,10][210,50]">
+                <node class="android.widget.TextView" text="￼٥٫٥" checked="true" selected="true" enabled="true" bounds="[110,10][210,50]" />
+            </node>
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[210,10][310,50]">
+                <node class="android.widget.ImageView" content-desc="مقاس" enabled="true" bounds="[210,10][310,50]" />
+            </node>
+        </node>
+    </hierarchy>"#,
+    );
+    let output = crate::backend::format_snapshot_with_labels(
+        &screen,
+        true,
+        OutputFormat::Compact,
+        true,
+        &labels,
+    );
+    let compact = &output.text;
+    let markdown = output.json["markdown"].as_str().expect("Markdown");
+    assert!(compact.contains("[e1] view \"東京 🍜\""), "{compact}");
+    assert!(
+        compact.contains("[e3] view \"\u{fffc}٥٫٥\" checked selected"),
+        "{compact}"
+    );
+    assert!(compact.contains("[e5] button \"مقاس\""), "{compact}");
+    assert!(markdown.contains("[e1]** `view` 東京 🍜"), "{markdown}");
+    assert!(
+        markdown.contains("[e3]** `view` \u{fffc}٥٫٥ `[checked]` `[selected]`"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("[e5]** `button` مقاس"), "{markdown}");
+    for output in [
+        output.json,
+        crate::live::live_snapshot_with_labels(&screen, &labels),
+    ] {
+        let elements = output["elements"].as_array().expect("elements");
+        for (reference, label) in [("e1", "東京 🍜"), ("e3", "\u{fffc}٥٫٥"), ("e5", "مقاس")]
+        {
+            let el = elements
+                .iter()
+                .find(|el| el["ref"] == reference)
+                .expect("control");
+            assert_eq!(el["label"], label);
+            assert!(el["text"].is_null() && el["desc"].is_null());
+            if reference == "e3" {
+                assert_eq!(el["res"], "id/chip");
+                assert_eq!(el["selected"], true);
+                assert_eq!(el["checked"], true);
+                assert_eq!(el["frame"], json!([110, 10, 100, 40]));
+            }
+        }
+    }
+    assert!(!crate::output::compact_with_labels(&screen, false, &labels).contains("view \"東京"));
+    assert!(!crate::output::markdown_with_labels(&screen, false, &labels).contains("`view` 東京"));
+    let full = crate::output::json_with_labels(&screen, false, &labels);
+    assert_eq!(full["elements"][2]["text"], "東京 🍜");
+    assert!(full["elements"]
+        .as_array()
+        .expect("elements")
+        .iter()
+        .all(|el| el.get("label").is_none()));
+}
+
+fn assert_unnamed_control(screen: &SnapshotScreen, labels: &[usize]) {
+    for output in [
+        crate::output::compact_with_labels(screen, true, labels),
+        crate::output::markdown_with_labels(screen, true, labels),
+    ] {
+        let line = output
+            .lines()
+            .find(|line| line.contains("[e0]"))
+            .expect("control");
+        assert!(
+            !line.contains("Other") && !line.contains('\u{fffc}'),
+            "{output}"
+        );
+    }
+    for output in [
+        crate::output::json_with_labels(screen, true, labels),
+        crate::live::live_snapshot_with_labels(screen, labels),
+    ] {
+        let control = &output["elements"][0];
+        assert_eq!(control["ref"], "e0");
+        assert!(control["label"].is_null(), "{control}");
+    }
+}
+
+#[test]
+fn wrapped_label_never_crosses_a_sensitive_or_interactive_control() {
+    for (class, parent, child) in [
+        ("android.widget.EditText", "", ""),
+        ("android.widget.EditText", r#"password="true""#, ""),
+        ("android.view.View", r#"password="true""#, ""),
+        ("android.view.View", "", r#"password="true""#),
+        (
+            "android.view.View",
+            "",
+            r#"clickable="true" enabled="false""#,
+        ),
+        (
+            "android.view.View",
+            "",
+            r#"clickable="true" enabled="true""#,
+        ),
+        ("android.view.View", "", r#"checked="true" enabled="true""#),
+        ("android.view.View", "", r#"selected="true" enabled="true""#),
+    ] {
+        let xml = format!(
+            r#"<hierarchy>
+            <node class="{class}" {parent} clickable="true" enabled="true" bounds="[10,10][110,50]">
+                <node class="android.widget.TextView" text="Other" {child} bounds="[10,10][110,50]" />
+            </node>
+        </hierarchy>"#
+        );
+        let (screen, labels) = label_snapshot(&xml);
+        assert_eq!(screen.elements.len(), 2);
+        assert_unnamed_control(&screen, &labels);
+    }
+}
+
+#[test]
+fn wrapped_label_requires_an_unambiguous_direct_child() {
+    let button = r#"<node class="android.widget.Button" enabled="true" clickable="true" bounds="[10,10][110,50]">"#;
+    let text = r#"<node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][110,50]" />"#;
+    for wrapper in [
+        "",
+        r#"bounds="[0,0][0,0]""#,
+        r#"clickable="true" enabled="true" bounds="[0,0][0,0]""#,
+    ] {
+        let group = format!(r#"<node class="android.view.View" {wrapper}>{text}</node>"#);
+        for body in [
+            format!("{button}</node>{group}"),
+            format!("{button}{group}</node>"),
+        ] {
+            let (screen, labels) = label_snapshot(&format!("<hierarchy>{body}</hierarchy>"));
+            assert_eq!(screen.elements.len(), 2);
+            assert_eq!(screen.elements[1].text.as_deref(), Some("Other"));
+            assert_unnamed_control(&screen, &labels);
+        }
+    }
+    for body in [
+        format!("{button}</node>{text}"),
+        format!("{button}{text}{text}</node>"),
+        format!("{button}{button}{text}</node></node>"),
+        format!("{button}{}</node>", text.replace("110,50", "90,50")),
+        format!("{button}{}</node>", text.replace("Other", "\u{fffc}")),
+        format!("{button}{}</node>", text.replace("TextView", "EditText")),
+        format!("{button}{}</node>", text.replace("TextView", "Button")),
+    ] {
+        let (screen, labels) = label_snapshot(&format!("<hierarchy>{body}</hierarchy>"));
+        assert_unnamed_control(&screen, &labels);
+    }
+    let (mut screen, labels) =
+        label_snapshot(&format!("<hierarchy>{button}{text}</node></hierarchy>"));
+    screen.formatted = None;
+    assert_unnamed_control(&screen, &labels);
+}
+
+#[test]
+fn wrapped_label_preserves_existing_text_and_descriptions() {
+    for attr in ["text", "content-desc"] {
+        let (screen, labels) = label_snapshot(&format!(
+            r#"<hierarchy>
+            <node class="android.view.View" {attr}="Own name" clickable="true" enabled="true" bounds="[10,10][110,50]">
+                <node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][110,50]" />
+            </node>
+        </hierarchy>"#
+        ));
+        assert!(crate::output::compact_with_labels(&screen, true, &labels)
+            .contains("[e0] view \"Own name\""));
+        assert!(crate::output::markdown_with_labels(&screen, true, &labels)
+            .contains("[e0]** `view` Own name"));
+        assert_eq!(
+            crate::live::live_snapshot_with_labels(&screen, &labels)["elements"][0]["label"],
+            "Own name"
+        );
+        assert!(
+            crate::output::json_with_labels(&screen, true, &labels)["elements"][0]["label"]
+                .is_null()
+        );
+    }
+}
+
 #[test]
 fn snapshot_interactive_filter_keeps_clickable_textviews_and_drops_inert_wrappers() {
     use lusor_drivers::interact::SnapshotScreen;

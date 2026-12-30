@@ -577,21 +577,37 @@ fn build_structured_node(
     }
 }
 
+// At the closing tag we know the full subtree. A filtered wrapper leaves a depth gap.
+fn wraps_label(subtree: &[StructuredNode]) -> bool {
+    let [parent, child] = subtree else {
+        return false;
+    };
+    child.depth == parent.depth + 1
+        && parent.bounds == child.bounds
+        && lusor_format::is_interactive(parent)
+        && !lusor_format::is_actionable(child)
+        && parent.flags.password != Some(true)
+        && child.flags.password != Some(true)
+        && !lusor_format::is_editable(parent)
+        && !lusor_format::is_editable(child)
+}
+
 fn parse_uiautomator_internal(
     xml: &str,
     screen_input: Option<ScreenSize>,
     apply_rotation: bool,
     collect_nodes: bool,
     collect_packages: bool,
+    mut label_parents: Option<&mut Vec<usize>>,
 ) -> ParsedHierarchy {
     let mut rotation = 0u32;
     let mut saw_hierarchy = false;
     let mut screen = screen_input;
     let mut effective = screen.unwrap_or(ScreenSize::new(u32::MAX, u32::MAX));
 
-    let mut nodes = Vec::new();
-    let mut kept: Vec<bool> = Vec::new();
-    let mut depth: isize = -1;
+    let mut nodes: Vec<StructuredNode> = Vec::new();
+    // Keep omitted ancestors on the stack so a visible grandchild cannot become a child.
+    let mut parents: Vec<Option<usize>> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut system_ui_count = 0usize;
@@ -637,48 +653,41 @@ fn parse_uiautomator_internal(
         }
 
         if token.closing {
-            depth -= 1;
+            if let (Some(Some(index)), Some(labels)) = (parents.pop(), label_parents.as_deref_mut())
+            {
+                if wraps_label(&nodes[index..]) {
+                    labels.push(index);
+                }
+            }
             continue;
         }
-        depth += 1;
 
         let attrs = RawNodeAttrs::parse(token.attrs_raw);
         let bounds = attrs
             .bounds
             .and_then(|raw| parse_bounds(&unescape_xml(raw)));
         let visible = bounds.map_or(0, |b| visibility_pct(b, effective));
-        let is_kept = bounds.is_some() && visible > 0;
-
-        if collect_nodes {
-            if let Ok(u_depth) = usize::try_from(depth) {
-                if u_depth >= kept.len() {
-                    kept.resize(u_depth + 1, false);
-                }
-                kept[u_depth] = is_kept;
-            }
-        }
-
+        let mut index = None;
         if let Some(bounds) = bounds.filter(|_| visible > 0) {
             if collect_packages {
                 record_package(attrs.package, &mut counts, &mut order, &mut system_ui_count);
             }
 
             if collect_nodes {
-                let u_depth = usize::try_from(depth).unwrap_or(0);
-                let parent_kept = u_depth > 0 && kept.get(u_depth - 1).copied().unwrap_or(false);
+                index = Some(nodes.len());
                 nodes.push(build_structured_node(
                     nodes.len() + 1,
                     &attrs,
                     bounds,
-                    u_depth,
+                    parents.len(),
                     visible,
-                    parent_kept,
+                    parents.last().is_some_and(Option::is_some),
                 ));
             }
         }
 
-        if token.self_closing {
-            depth -= 1;
+        if collect_nodes && !token.self_closing {
+            parents.push(index);
         }
     }
 
@@ -701,19 +710,32 @@ pub fn parse_uiautomator_hierarchy(
     xml: &str,
     physical_screen: Option<ScreenSize>,
 ) -> ParsedHierarchy {
-    parse_uiautomator_internal(xml, physical_screen, true, true, true)
+    parse_uiautomator_internal(xml, physical_screen, true, true, true, None)
+}
+
+/// Parses the same tree and returns the sorted indices of interactive parents with just one
+/// inert, same-frame direct child. Only the XML walk can distinguish an omitted wrapper.
+#[must_use]
+pub fn parse_uiautomator_with_label_parents(
+    xml: &str,
+    physical_screen: Option<ScreenSize>,
+) -> (ParsedHierarchy, Vec<usize>) {
+    let mut parents = Vec::new();
+    let parsed =
+        parse_uiautomator_internal(xml, physical_screen, true, true, true, Some(&mut parents));
+    (parsed, parents)
 }
 
 /// Infers the dominant visible Android package name from a `uiautomator` XML dump.
 #[must_use]
 pub fn uiautomator_package(xml: &str, screen: ScreenSize) -> Option<String> {
-    parse_uiautomator_internal(xml, Some(screen), false, false, true).package_name
+    parse_uiautomator_internal(xml, Some(screen), false, false, true, None).package_name
 }
 
 /// Parses an Android `uiautomator` XML hierarchy into visible [`StructuredNode`] items.
 #[must_use]
 pub fn parse_uiautomator_xml(xml: &str, screen: ScreenSize) -> Vec<StructuredNode> {
-    parse_uiautomator_internal(xml, Some(screen), false, true, false).nodes
+    parse_uiautomator_internal(xml, Some(screen), false, true, false, None).nodes
 }
 
 #[cfg(test)]

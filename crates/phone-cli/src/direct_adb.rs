@@ -34,9 +34,8 @@ use lusor_drivers::adb::{
     validate_package_name, validate_text, AdbConnection, AdbDevice, AdbDeviceState, DeviceOs,
     FormFactor, ANDROID_FOREGROUND_COMMAND,
 };
-use lusor_drivers::interact::{InteractElement, RawScreen};
-use lusor_drivers::uiautomator::{parse_uiautomator_hierarchy, ScreenSize};
-use lusor_format::{format_elements, FormatOptions};
+use lusor_drivers::interact::RawScreen;
+use lusor_drivers::uiautomator::ScreenSize;
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, Direction as UsbDirection, In, Out};
 use nusb::{Device as UsbDevice, Endpoint, Interface as UsbInterface, MaybeFuture};
@@ -55,7 +54,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 
-use crate::backend::single_quote_sh;
+use crate::backend::{android_xml_screen, single_quote_sh};
 use crate::device_aliases::write_private_file_atomic;
 use crate::output::{decode_base64, encode_base64};
 
@@ -3329,6 +3328,12 @@ impl DirectAdbSession {
     ///
     /// Returns [`DirectAdbError`] if dumping or parsing the UI hierarchy fails.
     pub fn capture_ui(&mut self) -> Result<RawScreen, DirectAdbError> {
+        self.capture_ui_with_labels().map(|(screen, _)| screen)
+    }
+
+    pub(crate) fn capture_ui_with_labels(
+        &mut self,
+    ) -> Result<(RawScreen, Vec<usize>), DirectAdbError> {
         let size = self.wm_size().unwrap_or(ScreenSize {
             width: 1080,
             height: 2400,
@@ -3341,20 +3346,7 @@ impl DirectAdbSession {
                 "uiautomator dump did not emit XML hierarchy".to_string(),
             ));
         };
-        let hierarchy_xml = &xml[xml_start..];
-        let parsed = parse_uiautomator_hierarchy(hierarchy_xml, Some(size));
-        let formatted = format_elements(&parsed.nodes, &FormatOptions::default());
-        let elements = parsed
-            .nodes
-            .iter()
-            .map(InteractElement::from_structured_node)
-            .collect();
-        Ok(RawScreen {
-            size: parsed.screen,
-            app: parsed.package_name,
-            elements,
-            formatted: Some(formatted.elements),
-        })
+        Ok(android_xml_screen(&xml[xml_start..], Some(size)))
     }
 
     /// Taps screen pixel coordinates `(x, y)` via `input tap`.

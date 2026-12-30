@@ -45,8 +45,8 @@ use crate::browser_bridge::is_valid_loopback_host;
 use crate::cli::{normalize_press_key_name, Direction, GlobalOptions, LiveSpec, OutputFormat};
 use crate::device_aliases::{canonical_device_key, write_private_file_atomic};
 use crate::output::{
-    is_snapshot_element_interactive, parse_formatted_interactivity, short_role, write_stderr_line,
-    write_stdout_line, CliError, CommandOutput, EXIT_BAD_REQUEST,
+    is_snapshot_element_interactive, parse_formatted_interactivity, short_role, wrapped_label,
+    write_stderr_line, write_stdout_line, CliError, CommandOutput, EXIT_BAD_REQUEST,
 };
 
 /// Environment variable overriding `~/.phone-cli/live-events` for per-device action events.
@@ -977,16 +977,19 @@ struct DeviceMeta {
     screen_size: Option<ScreenSize>,
 }
 
+type SnapshotReply = (SnapshotScreen, Vec<usize>);
+type ActionReply = (Result<LiveActionOutcome, CliError>, Vec<usize>);
+
 enum DeviceCommand {
     CaptureFrame {
         reply: mpsc::SyncSender<Result<Vec<u8>, CliError>>,
     },
     Snapshot {
-        reply: mpsc::SyncSender<Result<SnapshotScreen, CliError>>,
+        reply: mpsc::SyncSender<Result<SnapshotReply, CliError>>,
     },
     PerformAction {
         action: LiveAction,
-        reply: mpsc::SyncSender<Result<LiveActionOutcome, CliError>>,
+        reply: mpsc::SyncSender<Result<ActionReply, CliError>>,
     },
 }
 
@@ -1175,9 +1178,21 @@ impl LiveServer {
         D: LiveDevice + 'static,
         F: FnOnce() -> Result<D, CliError> + Send + 'static,
     {
+        Self::bind_with_labels(factory, config, |_| &[])
+    }
+
+    fn bind_with_labels<D, F>(
+        factory: F,
+        config: LiveServerConfig,
+        label_parents: fn(&D) -> &[usize],
+    ) -> Result<Self, CliError>
+    where
+        D: LiveDevice + 'static,
+        F: FnOnce() -> Result<D, CliError> + Send + 'static,
+    {
         validate_live_interval_ms(config.interval_ms)?;
         let token = generate_csrf_token()?;
-        let (meta, cmd_tx, actor_handle) = spawn_device_actor(factory)?;
+        let (meta, cmd_tx, actor_handle) = spawn_device_actor(factory, label_parents)?;
 
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.port.unwrap_or(0)));
         let listener = match TcpListener::bind(bind_addr) {
@@ -1352,6 +1367,7 @@ fn try_acquire_connection_slot(counter: &AtomicUsize) -> bool {
 
 fn spawn_device_actor<D, F>(
     factory: F,
+    label_parents: fn(&D) -> &[usize],
 ) -> Result<(DeviceMeta, mpsc::SyncSender<DeviceCommand>, JoinHandle<()>), CliError>
 where
     D: LiveDevice + 'static,
@@ -1391,10 +1407,14 @@ where
                         let _ = reply.send(device.capture_frame());
                     }
                     DeviceCommand::Snapshot { reply } => {
-                        let _ = reply.send(device.snapshot());
+                        let screen = device
+                            .snapshot()
+                            .map(|screen| (screen, label_parents(&device).to_vec()));
+                        let _ = reply.send(screen);
                     }
                     DeviceCommand::PerformAction { action, reply } => {
-                        let _ = reply.send(device.perform_action(&action));
+                        let result = device.perform_action(&action);
+                        let _ = reply.send(Ok((result, label_parents(&device).to_vec())));
                     }
                 }
             }
@@ -1465,8 +1485,11 @@ pub fn run_live(global: &GlobalOptions, spec: &LiveSpec) -> Result<CommandOutput
         read_only: spec.read_only,
     };
 
-    let server =
-        LiveServer::bind_with_factory(move || open_local_live_device(&global_owned), config)?;
+    let server = LiveServer::bind_with_labels(
+        move || open_local_live_device(&global_owned),
+        config,
+        crate::backend::LocalLiveDevice::label_parents,
+    )?;
     let info = server.info().clone();
     let payload = info.to_json_value();
 
@@ -1990,6 +2013,10 @@ fn is_valid_ios_bundle_id(bundle_id: &str) -> bool {
 /// Formats a [`SnapshotScreen`] into the `/snapshot.json` (and `409 stale_ref`) JSON envelope.
 #[must_use]
 pub fn live_snapshot_to_json(screen: &SnapshotScreen) -> Value {
+    live_snapshot_with_labels(screen, &[])
+}
+
+pub(crate) fn live_snapshot_with_labels(screen: &SnapshotScreen, labels: &[usize]) -> Value {
     let native_flags = parse_formatted_interactivity(screen);
     let mut elements = Vec::with_capacity(screen.elements.len());
     let mut interactive_count = 0usize;
@@ -1999,7 +2026,9 @@ pub fn live_snapshot_to_json(screen: &SnapshotScreen) -> Value {
         if interactive {
             interactive_count += 1;
         }
-        elements.push(live_element_to_json(el, idx, interactive));
+        let label = wrapped_label(screen, idx, native_flags.as_deref(), labels)
+            .or_else(|| el.semantic_label());
+        elements.push(live_element_to_json(el, idx, interactive, label));
     }
 
     let (screen_width, screen_height) = match screen.size {
@@ -2019,7 +2048,12 @@ pub fn live_snapshot_to_json(screen: &SnapshotScreen) -> Value {
     })
 }
 
-fn live_element_to_json(el: &InteractElement, idx: usize, interactive: bool) -> Value {
+fn live_element_to_json(
+    el: &InteractElement,
+    idx: usize,
+    interactive: bool,
+    label: Option<String>,
+) -> Value {
     let ref_str = el.r#ref.clone().unwrap_or_else(|| format!("e{idx}"));
     let mut obj = serde_json::Map::new();
     obj.insert("ref".to_string(), json!(ref_str));
@@ -2027,7 +2061,7 @@ fn live_element_to_json(el: &InteractElement, idx: usize, interactive: bool) -> 
     obj.insert("class".to_string(), json!(el.class));
     obj.insert("frame".to_string(), json!(el.frame));
     obj.insert("interactive".to_string(), json!(interactive));
-    if let Some(label) = el.semantic_label() {
+    if let Some(label) = label {
         obj.insert("label".to_string(), json!(label));
     }
     if let Some(t) = &el.text {
@@ -2864,7 +2898,7 @@ fn handle_connection(mut stream: TcpStream, state: &LiveState) {
                         "error": "device returned empty screenshot",
                     }),
                 ),
-                Err(err) => write_cli_error_response(&mut stream, &err, state),
+                Err(err) => write_cli_error_response(&mut stream, &err, state, &[]),
             }
         }
         ("GET", "/snapshot.json") => {
@@ -2872,11 +2906,15 @@ fn handle_connection(mut stream: TcpStream, state: &LiveState) {
                 .device
                 .send_command(|reply| DeviceCommand::Snapshot { reply })
             {
-                Ok(screen) => {
+                Ok((screen, labels)) => {
                     state.update_screen_size(screen.size);
-                    write_http_json(&mut stream, "200 OK", &live_snapshot_to_json(&screen));
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &live_snapshot_with_labels(&screen, &labels),
+                    );
                 }
-                Err(err) => write_cli_error_response(&mut stream, &err, state),
+                Err(err) => write_cli_error_response(&mut stream, &err, state, &[]),
             }
         }
         ("GET", "/events") => {
@@ -2944,14 +2982,15 @@ fn handle_connection(mut stream: TcpStream, state: &LiveState) {
             let action = match parse_action_request(&body) {
                 Ok(a) => a,
                 Err(err) => {
-                    write_cli_error_response(&mut stream, &err, state);
+                    write_cli_error_response(&mut stream, &err, state, &[]);
                     return;
                 }
             };
-            match state
+            let (result, labels) = state
                 .device
                 .send_command(|reply| DeviceCommand::PerformAction { action, reply })
-            {
+                .unwrap_or_else(|err| (Err(err), Vec::new()));
+            match result {
                 Ok(outcome) => {
                     if let Some(ref scr) = outcome.screen {
                         state.update_screen_size(scr.size);
@@ -2965,11 +3004,14 @@ fn handle_connection(mut stream: TcpStream, state: &LiveState) {
                         state.record_action_event(ev);
                     }
                     if let Some(scr) = outcome.screen {
-                        resp.insert("screen".to_string(), live_snapshot_to_json(&scr));
+                        resp.insert(
+                            "screen".to_string(),
+                            live_snapshot_with_labels(&scr, &labels),
+                        );
                     }
                     write_http_json(&mut stream, "200 OK", &Value::Object(resp));
                 }
-                Err(err) => write_cli_error_response(&mut stream, &err, state),
+                Err(err) => write_cli_error_response(&mut stream, &err, state, &labels),
             }
         }
         _ => {
@@ -2986,7 +3028,12 @@ fn handle_connection(mut stream: TcpStream, state: &LiveState) {
     }
 }
 
-fn write_cli_error_response(stream: &mut TcpStream, err: &CliError, state: &LiveState) {
+fn write_cli_error_response(
+    stream: &mut TcpStream,
+    err: &CliError,
+    state: &LiveState,
+    labels: &[usize],
+) {
     let status = if err.code == "stale_ref" {
         "409 Conflict"
     } else if err.code == "not_found" {
@@ -3008,7 +3055,10 @@ fn write_cli_error_response(stream: &mut TcpStream, err: &CliError, state: &Live
     }
     if let Some(screen) = &err.screen {
         state.update_screen_size(screen.size);
-        obj.insert("screen".to_string(), live_snapshot_to_json(screen));
+        obj.insert(
+            "screen".to_string(),
+            live_snapshot_with_labels(screen, labels),
+        );
     }
     write_http_json(stream, status, &Value::Object(obj));
 }

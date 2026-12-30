@@ -242,8 +242,16 @@ pub fn emit_error(err: &CliError, json_mode: bool) -> u8 {
 /// Returns `true` when an element is likely interactive based on its class and state alone.
 #[must_use]
 pub fn is_element_interactive(el: &InteractElement) -> bool {
-    let lower = el.class.to_ascii_lowercase();
-    if lower.contains("button")
+    interactive_class(&el.class)
+        || el.checked == Some(true)
+        || el.selected == Some(true)
+        || el.focused == Some(true)
+        || el.range.is_some()
+}
+
+fn interactive_class(class: &str) -> bool {
+    let lower = class.to_ascii_lowercase();
+    lower.contains("button")
         || lower.contains("edittext")
         || lower.contains("textfield")
         || lower.contains("textarea")
@@ -271,13 +279,6 @@ pub fn is_element_interactive(el: &InteractElement) -> bool {
         || lower.contains("segmentedcontrol")
         || lower.contains("colorwell")
         || lower.contains("cell")
-    {
-        return true;
-    }
-    el.checked == Some(true)
-        || el.selected == Some(true)
-        || el.focused == Some(true)
-        || el.range.is_some()
 }
 
 /// Extracts per-element native interactivity flags when `screen.formatted` carries a 1-to-1
@@ -323,6 +324,45 @@ pub(crate) fn is_snapshot_element_interactive(
         .and_then(|flags| flags.get(idx).copied())
         .unwrap_or(false)
         || is_element_interactive(el)
+}
+
+fn visible_name(el: &InteractElement) -> Option<&str> {
+    [el.text.as_deref(), el.desc.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(trim_js_whitespace)
+        .find(|v| !v.is_empty())
+}
+
+/// Only the XML parser can establish the relationship before invisible nodes are removed.
+pub(crate) fn wrapped_label(
+    screen: &SnapshotScreen,
+    idx: usize,
+    native_flags: Option<&[bool]>,
+    labels: &[usize],
+) -> Option<String> {
+    let outer = screen.elements.get(idx)?;
+    if labels.binary_search(&idx).is_err()
+        || !*native_flags?.get(idx)?
+        || visible_name(outer).is_some()
+        || matches!(short_role(&outer.class), "input" | "search" | "password")
+    {
+        return None;
+    }
+    let child = screen.elements.get(idx + 1)?;
+    if child.frame != outer.frame
+        || child.focused == Some(true)
+        || child.range.is_some()
+        || (child.checked == Some(true) && outer.checked != Some(true))
+        || (child.selected == Some(true) && outer.selected != Some(true))
+        || !matches!(short_role(&child.class), "text" | "image" | "view")
+        || interactive_class(&child.class)
+    {
+        return None;
+    }
+    visible_name(child)
+        .filter(|v| v.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace()))
+        .map(str::to_owned)
 }
 
 /// Maps a native widget class name to a short, token-efficient role label.
@@ -375,6 +415,14 @@ pub fn short_role(class: &str) -> &'static str {
 /// Formats a [`SnapshotScreen`] into compact, token-efficient lines (`[e0] button "Settings"`).
 #[must_use]
 pub fn format_snapshot_compact(screen: &SnapshotScreen, interactive_only: bool) -> String {
+    compact_with_labels(screen, interactive_only, &[])
+}
+
+pub(crate) fn compact_with_labels(
+    screen: &SnapshotScreen,
+    interactive_only: bool,
+    labels: &[usize],
+) -> String {
     let mut out = String::new();
     let _ = write!(out, "seq={}", screen.seq);
     if let Some(app) = &screen.app {
@@ -405,7 +453,8 @@ pub fn format_snapshot_compact(screen: &SnapshotScreen, interactive_only: bool) 
             ref_tok
         };
         let role = short_role(&el.class);
-        let label = el.semantic_label();
+        let label = wrapped_label(screen, idx, native_flags.as_deref(), labels)
+            .or_else(|| el.semantic_label());
 
         out.push('\n');
         let _ = write!(out, "[{ref_label}] {role}");
@@ -449,6 +498,14 @@ pub fn format_snapshot_compact(screen: &SnapshotScreen, interactive_only: bool) 
 /// skipping empty layout wrappers.
 #[must_use]
 pub fn format_snapshot_markdown(screen: &SnapshotScreen, interactive_only: bool) -> String {
+    markdown_with_labels(screen, interactive_only, &[])
+}
+
+pub(crate) fn markdown_with_labels(
+    screen: &SnapshotScreen,
+    interactive_only: bool,
+    labels: &[usize],
+) -> String {
     let mut out = String::new();
     let header = screen
         .app
@@ -473,9 +530,13 @@ pub fn format_snapshot_markdown(screen: &SnapshotScreen, interactive_only: bool)
         if interactive_only && !interactive {
             continue;
         }
+        let borrowed = interactive_only
+            .then(|| wrapped_label(screen, idx, native_flags.as_deref(), labels))
+            .flatten();
         if append_markdown_element(
             &mut out,
             el,
+            borrowed.as_deref(),
             idx,
             interactive,
             shown == 0,
@@ -494,6 +555,7 @@ pub fn format_snapshot_markdown(screen: &SnapshotScreen, interactive_only: bool)
 fn append_markdown_element(
     out: &mut String,
     el: &InteractElement,
+    borrowed: Option<&str>,
     idx: usize,
     interactive: bool,
     first_item: bool,
@@ -528,6 +590,7 @@ fn append_markdown_element(
         (Some(t), Some(d)) => (Some(t), Some(d)),
         (Some(t), None) => (Some(t), None),
         (None, Some(d)) => (Some(d), None),
+        (None, None) if borrowed.is_some() => (borrowed, None),
         (None, None) => (
             el.id
                 .as_deref()
@@ -626,6 +689,14 @@ fn escape_markdown_inline(raw: &str) -> String {
 /// Serializes a [`SnapshotScreen`] into structured JSON, optionally filtering to interactive elements.
 #[must_use]
 pub fn snapshot_to_json(screen: &SnapshotScreen, interactive_only: bool) -> Value {
+    json_with_labels(screen, interactive_only, &[])
+}
+
+pub(crate) fn json_with_labels(
+    screen: &SnapshotScreen,
+    interactive_only: bool,
+    labels: &[usize],
+) -> Value {
     let native_flags = interactive_only
         .then(|| parse_formatted_interactivity(screen))
         .flatten();
@@ -636,7 +707,13 @@ pub fn snapshot_to_json(screen: &SnapshotScreen, interactive_only: bool) -> Valu
         .filter(|(idx, el)| {
             !interactive_only || is_snapshot_element_interactive(el, *idx, native_flags.as_deref())
         })
-        .map(|(idx, el)| element_to_json(el, idx))
+        .map(|(idx, el)| {
+            element_to_json(
+                el,
+                idx,
+                wrapped_label(screen, idx, native_flags.as_deref(), labels),
+            )
+        })
         .collect();
 
     let mut obj = serde_json::Map::new();
@@ -654,13 +731,16 @@ pub fn snapshot_to_json(screen: &SnapshotScreen, interactive_only: bool) -> Valu
     Value::Object(obj)
 }
 
-fn element_to_json(el: &InteractElement, idx: usize) -> Value {
+fn element_to_json(el: &InteractElement, idx: usize, label: Option<String>) -> Value {
     let ref_str = el.r#ref.clone().unwrap_or_else(|| format!("e{idx}"));
     let mut obj = serde_json::Map::new();
     obj.insert("ref".to_string(), json!(ref_str));
     obj.insert("role".to_string(), json!(short_role(&el.class)));
     obj.insert("class".to_string(), json!(el.class));
     obj.insert("frame".to_string(), json!(el.frame));
+    if let Some(label) = label {
+        obj.insert("label".to_string(), Value::String(label));
+    }
     if let Some(t) = &el.text {
         obj.insert("text".to_string(), json!(t));
     }
