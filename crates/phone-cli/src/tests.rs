@@ -3503,6 +3503,89 @@ fn map_route_resolution_matches_local_app_map_ts_semantics() {
 }
 
 #[test]
+fn redacts_phone_numbers_as_people_write_them_in_other_countries() {
+    use crate::map::redact_pii_and_secrets;
+
+    // Reserved or made-up numbers.
+    for number in [
+        "07700 900123",
+        "06 39 98 00 01",
+        "06\u{A0}39\u{A0}98\u{A0}00\u{A0}01",
+        "0152 28817386",
+        "01700-000000",
+        "01700000000",
+        "98765 43210",
+        "612 34 56 78",
+        "601 234 567",
+        "0532 123 45 67",
+        "8 (912) 345-67-89",
+        "8123 4567",
+        "2025550123",
+        "12025550123",
+        "13800138000",
+        "+44 (0)20 7946 0958",
+        "+4532123456",
+        "\u{09E6}\u{09E7}\u{09ED}\u{09E6}\u{09E6}-\u{09E6}\u{09E6}\u{09E6}\u{09E6}\u{09E6}\u{09E6}",
+    ] {
+        assert_eq!(
+            redact_pii_and_secrets(&format!("Call {number}, home")).0,
+            "Call [redacted-phone], home",
+            "{number}"
+        );
+        assert_eq!(
+            redact_pii_and_secrets(&format!("Call \u{202A}{number}\u{202C}")).0,
+            "Call \u{202A}[redacted-phone]\u{202C}",
+            "{number} inside direction marks"
+        );
+    }
+}
+
+#[test]
+fn redacts_numbers_at_the_end_of_a_sentence() {
+    use crate::map::redact_pii_and_secrets;
+
+    for (raw, clean) in [
+        ("Call 555-123-4567.", "Call [redacted-phone]."),
+        ("Card 4111 1111 1111 1111.", "Card [redacted-number]."),
+        (
+            "Card 4111\u{A0}1111\u{A0}1111\u{A0}1111",
+            "Card [redacted-number]",
+        ),
+    ] {
+        assert_eq!(redact_pii_and_secrets(raw).0, clean);
+    }
+}
+
+#[test]
+fn keeps_numbers_that_are_not_private() {
+    use crate::map::redact_pii_and_secrets;
+
+    for text in [
+        "2026-12-30 10:15:32",
+        "30.12.2026 10.15",
+        "30/12/2026 22:15",
+        "2025-2026",
+        "1,234,567 views",
+        "1.234.567",
+        "$1,299.00",
+        "0.123456789",
+        "16.0.0.1234",
+        "v0.7.2",
+        "1080 x 2400",
+        "448 MB used since Dec 1",
+        "Build 20261230",
+        "1767096000",
+        "Order #12345678",
+        "5 000 000 downloads",
+        "5551234567.pdf",
+        "37.7749, -122.4194",
+        "com.android.settings:id/button3",
+    ] {
+        assert_eq!(redact_pii_and_secrets(text), (text.to_string(), 0));
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn map_validate_and_sanitize_scrub_pii_secrets_points_and_remap_keys() {
     use crate::map::{

@@ -2437,10 +2437,11 @@ pub fn redact_pii_and_secrets(input: &str) -> (String, usize) {
 }
 
 /// Finds non-overlapping `(start_byte, end_byte, SensitiveKind)` spans in `text` in priority order:
-/// secrets first, then emails, then 13-19 digit card runs, then phone numbers.
+/// secrets first, then emails, then 13-19 digit card runs, then SSNs, then phone numbers.
 fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SensitiveKind)> {
     let mut spans: Vec<(usize, usize, SensitiveKind)> = Vec::new();
-    let bytes = text.as_bytes();
+    let folded = FoldedText::new(text);
+    let bytes = folded.bytes.as_slice();
     let len = bytes.len();
 
     let overlaps = |existing: &[(usize, usize, SensitiveKind)], s: usize, e: usize| -> bool {
@@ -2451,7 +2452,7 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SensitiveKind)> {
     let mut i = 0usize;
     while i < len {
         if is_token_boundary_before(bytes, i) {
-            if let Some(end) = match_bearer_token(text, i)
+            if let Some(end) = match_bearer_token(bytes, i)
                 .or_else(|| match_jwt(bytes, i))
                 .or_else(|| match_prefixed_secret(bytes, i))
             {
@@ -2493,24 +2494,7 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SensitiveKind)> {
         pos += 1;
     }
 
-    // 4. Phone numbers (`+CC ...`, `(555) 123-4567`, `555-123-4567`, `010-1234-5678`).
-    let mut pos = 0usize;
-    while pos < len {
-        if (bytes[pos] == b'+' || bytes[pos] == b'(' || bytes[pos].is_ascii_digit())
-            && is_phone_boundary_before(bytes, pos)
-        {
-            if let Some(end) = match_phone_number(bytes, pos) {
-                if !overlaps(&spans, pos, end) {
-                    spans.push((pos, end, SensitiveKind::Phone));
-                    pos = end;
-                    continue;
-                }
-            }
-        }
-        pos += 1;
-    }
-
-    // 5. US Social Security numbers (`DDD-DD-DDDD`).
+    // 4. US Social Security numbers (`DDD-DD-DDDD`).
     let mut pos = 0usize;
     while pos + 11 <= len {
         if bytes[pos].is_ascii_digit() && is_ssn_boundary_before(bytes, pos) {
@@ -2525,8 +2509,84 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SensitiveKind)> {
         pos += 1;
     }
 
+    // 5. Phone numbers (`+CC ...`, `(555) 123-4567`, `06 39 98 00 01`, `07700 900123`).
+    let mut pos = 0usize;
+    while pos < len {
+        if let Some(end) = match_date(bytes, pos) {
+            pos = end;
+            continue;
+        }
+        if (bytes[pos] == b'+' || bytes[pos] == b'(' || bytes[pos].is_ascii_digit())
+            && is_phone_boundary_before(bytes, pos)
+        {
+            if let Some(end) = match_phone_number(bytes, pos) {
+                if !overlaps(&spans, pos, end) {
+                    spans.push((pos, end, SensitiveKind::Phone));
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+
     spans.sort_by_key(|&(start, _, _)| start);
     spans
+        .into_iter()
+        .map(|(start, end, kind)| (folded.offsets[start].0, folded.offsets[end - 1].1, kind))
+        .collect()
+}
+
+/// `text` with one byte per character, so the ASCII matchers also see local digits (`\u{09E6}`),
+/// no-break spaces and hyphens. Invisible direction marks, which Android puts around phone
+/// numbers, are left out. `offsets` holds the byte range of each character in the original text.
+struct FoldedText {
+    bytes: Vec<u8>,
+    offsets: Vec<(usize, usize)>,
+}
+
+impl FoldedText {
+    /// Stands for any character the matchers do not care about.
+    const OTHER: u8 = 0xFF;
+
+    fn new(text: &str) -> Self {
+        let mut bytes = Vec::with_capacity(text.len());
+        let mut offsets = Vec::with_capacity(text.len());
+        for (at, c) in text.char_indices() {
+            let byte = match c {
+                _ if c.is_ascii() => c as u8,
+                '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}' => continue,
+                '\u{2010}' | '\u{2011}' | '\u{FF0D}' => b'-',
+                '\u{FF0B}' => b'+',
+                '\u{FF08}' => b'(',
+                '\u{FF09}' => b')',
+                _ if c.is_whitespace() => b' ',
+                _ => local_digit(c).unwrap_or(Self::OTHER),
+            };
+            bytes.push(byte);
+            offsets.push((at, at + c.len_utf8()));
+        }
+        Self { bytes, offsets }
+    }
+}
+
+/// ASCII digit for a decimal digit of another script, such as Arabic, Devanagari or Bengali.
+fn local_digit(c: char) -> Option<u8> {
+    const ZEROS: &[u32] = &[
+        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+        0x0D66, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x17E0, 0x1810, 0xFF10,
+    ];
+    ZEROS
+        .iter()
+        .filter_map(|zero| u32::from(c).checked_sub(*zero))
+        .find(|value| *value < 10)
+        .and_then(|value| u8::try_from(value).ok())
+        .map(|value| b'0' + value)
 }
 
 fn is_ssn_boundary_before(bytes: &[u8], idx: usize) -> bool {
@@ -2586,7 +2646,11 @@ fn is_digit_boundary_after(bytes: &[u8], idx: usize) -> bool {
         return true;
     }
     let next = bytes[idx];
-    !(next.is_ascii_alphanumeric() || next == b'_' || next == b'.')
+    if next == b'.' {
+        // A full stop ends the number, a decimal point or file extension does not.
+        return !bytes.get(idx + 1).is_some_and(u8::is_ascii_alphanumeric);
+    }
+    !(next.is_ascii_alphanumeric() || next == b'_')
 }
 
 fn is_phone_boundary_before(bytes: &[u8], idx: usize) -> bool {
@@ -2597,8 +2661,44 @@ fn is_phone_boundary_before(bytes: &[u8], idx: usize) -> bool {
     !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b'/')
 }
 
-fn match_bearer_token(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
+/// True when `idx` continues a longer run of digit groups, such as the `12` in `2026-12`.
+fn follows_digit_group(bytes: &[u8], idx: usize) -> bool {
+    idx >= 2 && matches!(bytes[idx - 1], b' ' | b'-' | b'.') && bytes[idx - 2].is_ascii_digit()
+}
+
+/// Matches `2026-12-30`, `30.12.2026` and similar dates, which look like short phone numbers.
+fn match_date(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && bytes[start - 1].is_ascii_digit() {
+        return None;
+    }
+    let mut parts = [(0usize, 0u32); 3];
+    let mut cur = start;
+    let mut sep = 0u8;
+    for (i, part) in parts.iter_mut().enumerate() {
+        if i > 0 {
+            let b = *bytes.get(cur)?;
+            if !matches!(b, b'-' | b'.' | b'/' | b' ') || (i == 2 && b != sep) {
+                return None;
+            }
+            sep = b;
+            cur += 1;
+        }
+        while let Some(b) = bytes.get(cur).filter(|b| b.is_ascii_digit()) {
+            part.0 += 1;
+            if part.0 > 4 {
+                return None;
+            }
+            part.1 = part.1 * 10 + u32::from(b - b'0');
+            cur += 1;
+        }
+    }
+    let year = |p: (usize, u32)| p.0 == 4 && (1900..2100).contains(&p.1);
+    let day = |p: (usize, u32)| (1..=2).contains(&p.0) && (1..=31).contains(&p.1);
+    let [a, b, c] = parts;
+    ((year(a) && day(b) && day(c)) || (day(a) && day(b) && year(c))).then_some(cur)
+}
+
+fn match_bearer_token(bytes: &[u8], start: usize) -> Option<usize> {
     if !bytes
         .get(start..start + 7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
@@ -2810,7 +2910,7 @@ fn match_phone_number(bytes: &[u8], start: usize) -> Option<usize> {
             open_parens += 1;
             separators += 1;
             cur += 1;
-        } else if b == b')' && open_parens == 1 && (2..=4).contains(&cur_group) {
+        } else if b == b')' && open_parens == 1 && (1..=5).contains(&cur_group) {
             open_parens = 0;
             group_lens.push(cur_group);
             cur_group = 0;
@@ -2840,17 +2940,14 @@ fn match_phone_number(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
 
-    // International `+` numbers: 10..=15 digits (with or without separators).
+    // International `+` numbers: 8..=15 digits (with or without separators).
     if has_plus {
-        if (10..=15).contains(&digits) {
-            return Some(cur);
-        }
-        return None;
+        return (8..=15).contains(&digits).then_some(cur);
     }
 
     // Domestic separated phone numbers (e.g. `555-123-4567`, `(555) 123-4567`, `010-1234-5678`):
     // require at least 2 separators and 10..=12 digits with realistic 3-4 digit tail group so
-    // dates (`2026-12-26`) and versions (`15.0.1`) never trigger false positives.
+    // versions (`15.0.1`) never trigger false positives.
     if separators >= 2
         && (10..=12).contains(&digits)
         && group_lens.len() >= 3
@@ -2861,5 +2958,35 @@ fn match_phone_number(bytes: &[u8], start: usize) -> Option<usize> {
         return Some(cur);
     }
 
-    None
+    let number = &bytes[start..cur];
+    let mut lead = number.iter().copied().filter(u8::is_ascii_digit);
+    let lead = (lead.next()?, lead.next()?);
+
+    // National numbers with a trunk `0`, however they are grouped (`07700 900123`,
+    // `06 39 98 00 01`, `01700000000`). A decimal such as `0.123456789` is not one.
+    if lead.0 == b'0' && (9..=12).contains(&digits) && !number.starts_with(b"0.") {
+        return Some(cur);
+    }
+
+    // The rest have no prefix to go by, so never start in the middle of a longer number.
+    if follows_digit_group(bytes, start) {
+        return None;
+    }
+    if separators == 0 {
+        // `2025550123`, `12025550123`, `13800138000`. Unix timestamps start with 1.
+        let plausible = match digits {
+            10 => lead.0 >= b'2',
+            11 => lead.0 == b'1' && lead.1 >= b'2',
+            _ => false,
+        };
+        return plausible.then_some(cur);
+    }
+    // `98765 43210`, `601 234 567`, `8123 4567`, `32 12 34 56`, `8 (912) 345-67-89`.
+    let years = number
+        .split(|b| !b.is_ascii_digit())
+        .all(|group| group.len() == 4 && matches!(group, [b'1', b'9', ..] | [b'2', b'0', ..]));
+    let grouped = group_lens.iter().skip(1).all(|len| (2..=5).contains(len))
+        && group_lens[0] <= 5
+        && !number.contains(&b'.');
+    (grouped && !years && (8..=12).contains(&digits)).then_some(cur)
 }
