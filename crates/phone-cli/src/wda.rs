@@ -40,7 +40,7 @@ use crate::ios_native::{
     auto_enable_ios_wifi_best_effort, find_executable_on_path, probe_wda_ready,
 };
 use crate::output::{
-    write_json_stdout, write_stderr_line, write_stdout_line, CliError, CommandOutput, EXIT_OK,
+    emit_interactive_notice, write_json_stdout, write_stdout_line, CliError, CommandOutput, EXIT_OK,
 };
 
 /// Default loopback TCP port bound by `phone wda`.
@@ -2453,10 +2453,14 @@ fn run_wda_serve_inner(
                                 state.supervisor_pid
                             ));
                             if let Some(lp) = &state.log_path {
-                                write_stderr_line(&format!(
-                                    "serving in foreground (log: {lp}); press Ctrl-C or run `phone wda stop --port {}` to stop",
-                                    spec.port
-                                ));
+                                emit_interactive_notice(
+                                    &format!(
+                                        "serving in foreground (log: {lp}); press Ctrl-C or run `phone wda stop --port {}` to stop",
+                                        spec.port
+                                    ),
+                                    false,
+                                    false,
+                                );
                             }
                         }
                     }

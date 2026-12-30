@@ -23,6 +23,7 @@ mod tss;
 mod audio;
 mod ax;
 mod ddi;
+mod display;
 mod doctor;
 mod front;
 mod hid;
@@ -44,14 +45,15 @@ use std::time::{Duration, Instant};
 
 use idevice::pairing_file::PairingFile;
 use idevice::services::core_device::{
-    AppServiceClient, ImageFormat, IndigoHidClient, ScreenCaptureServiceClient,
-    UniversalHidServiceClient,
+    AppServiceClient, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, HidSurface, ImageFormat, IndigoHidClient,
+    OrientationServiceClient, ScreenCaptureServiceClient, UniversalHidServiceClient,
 };
 use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::diagnostics_relay::DiagnosticsRelayClient;
 use idevice::services::installation_proxy::InstallationProxyClient;
 use idevice::services::lockdown::LockdownClient;
 use idevice::services::rsd::RsdHandshake;
+use idevice::services::springboardservices::SpringBoardServicesClient;
 use idevice::tcp::handle::{AckProbe, AdapterHandle};
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::{Idevice, IdeviceService, RsdService};
@@ -61,12 +63,16 @@ pub use audio::{AudioSink, AudioUnit, CHANNELS, ELD_CONFIG, FRAME_SAMPLES, SAMPL
 /// Timing and size measurements for one accessibility `/state` read (see [`Session::last_read`]).
 pub use ax::Timing;
 pub use ddi::DdiSources;
+pub use display::ScreenOrientation;
 pub use doctor::{DoctorDevice, DoctorReport, doctor};
 pub use front::{FrontApp, FrontReader};
 pub use hid::{Button, DEVICE_TIMEOUT, Dropped, Hold, unmapped_chars};
 /// Async byte stream required by [`NetTunnel`]: any Tokio
 /// `AsyncRead + AsyncWrite + Unpin + Send + Sync + Debug`.
 pub use idevice::ReadWrite;
+pub use idevice::services::core_device::{
+    DigitizerTarget, Orientation, OrientationState, RotationDirection,
+};
 use pairing::quiet;
 pub use pairing::{DefaultPairingStore, FilePairingStore, PairingStore, UsbmuxdStore};
 pub use pasteboard::NO_PASTEBOARD_SERVICE;
@@ -119,6 +125,8 @@ pub(crate) const USBMUXD_TIMEOUT: Duration = Duration::from_secs(10);
 const WIRELESS_LOCKDOWN_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
 const WIFI_ENABLE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_SUMMARY_TIMEOUT: Duration = Duration::from_secs(3);
+const ORIENTATION_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const SPRINGBOARD_RSD_SERVICE: &str = "com.apple.springboardservices.shim.remote";
 
 type Conn = (AdapterHandle, RsdHandshake);
 
@@ -1032,6 +1040,14 @@ pub struct Session {
     stream: Option<stream::Stream>,
     /// Where the display stream's media goes, kept for a restart.
     sinks: stream::Sinks,
+    hid_surfaces: Vec<HidSurface>,
+    displays: Vec<display::DisplayDescriptor>,
+    display_id: i64,
+    active_display_unique_id: Option<String>,
+    rejected_display_ids: Vec<i64>,
+    allow_alternate_displays: bool,
+    active_screen_points: Option<(f64, f64)>,
+    orientation: ScreenOrientation,
     ax: ax::AxReader,
     /// Frontmost app tracker driven by `mobilenotifications`.
     front: FrontReader,
@@ -1409,7 +1425,42 @@ async fn finish<S: PairingStore>(
     step(p, "ddi", &detail);
 
     let (uhid, indigo, surfaces) = bounded("input", STEP_TIMEOUT, open_input(&mut conn)).await?;
-    step(p, "input", &format!("{surfaces} surfaces"));
+    step(p, "input", &format!("{} surfaces", surfaces.len()));
+
+    let mut allow_alternate_displays = surfaces.len() >= display::MULTI_DISPLAY_MIN_SURFACES
+        || display::is_foldable_model(&phone.model);
+    let mut displays = Vec::new();
+    let mut initial_display_id = stream::DEFAULT_DISPLAY_ID;
+    let mut active_display_unique_id = None;
+    let mut active_screen_points = None;
+    let mut orientation = ScreenOrientation::Portrait;
+    let mut candidate_ids = Vec::new();
+
+    if allow_alternate_displays {
+        displays = discover_displays(&mut conn).await;
+        if displays.len() > 1 {
+            allow_alternate_displays = true;
+        }
+        candidate_ids = display::candidate_stream_display_ids(&displays);
+        if let Some(active) = display::select_active_display(
+            &displays,
+            Some(stream::DEFAULT_DISPLAY_ID),
+            None,
+            phone.screen.scale,
+        ) {
+            if let Some(id) = active.display_id {
+                initial_display_id = id;
+            }
+            active_display_unique_id = active.unique_id.clone();
+            active_screen_points = active.logical_points(phone.screen.scale);
+            if let Some(orient) = active.orientation {
+                orientation = orient;
+            }
+        }
+        if let Some(live_orient) = query_interface_orientation(&mut conn).await {
+            orientation = live_orient;
+        }
+    }
 
     let sinks = stream::Sinks {
         video: opts.on_access_unit.map(Arc::new),
@@ -1418,11 +1469,24 @@ async fn finish<S: PairingStore>(
     let st = bounded(
         "display",
         STEP_TIMEOUT,
-        stream::start(&mut conn, sinks.clone()),
+        stream::start(
+            &mut conn,
+            sinks.clone(),
+            initial_display_id,
+            &candidate_ids,
+            &[],
+            allow_alternate_displays,
+        ),
     )
     .await?;
     step(p, "display", "startMediaStream audio+video OK");
 
+    let display_id = if allow_alternate_displays {
+        st.display_id()
+    } else {
+        stream::DEFAULT_DISPLAY_ID
+    };
+    let rejected_display_ids = st.rejected_display_ids().to_vec();
     let keyframes = Arc::new(Mutex::new(Some(st.keyframes())));
     let front = FrontReader::new(&conn.0, &conn.1);
     front.start();
@@ -1433,6 +1497,14 @@ async fn finish<S: PairingStore>(
         indigo: Some(indigo),
         stream: Some(st),
         sinks,
+        hid_surfaces: surfaces,
+        displays,
+        display_id,
+        active_display_unique_id,
+        rejected_display_ids,
+        allow_alternate_displays,
+        active_screen_points,
+        orientation,
         ax: ax::AxReader::default(),
         front,
         last_input: Arc::new(Mutex::new(None)),
@@ -1445,7 +1517,33 @@ async fn finish<S: PairingStore>(
     })
 }
 
-async fn open_uhid(conn: &mut Conn) -> Result<(Hid, usize)> {
+async fn discover_displays(conn: &mut Conn) -> Vec<display::DisplayDescriptor> {
+    match stream::query_media_support_info(conn).await {
+        Ok(val) => display::parse_media_support_displays(&val),
+        Err(err) => {
+            log::debug!("media support display discovery skipped: {err}");
+            Vec::new()
+        }
+    }
+}
+
+async fn query_interface_orientation((tcp, hs): &mut Conn) -> Option<ScreenOrientation> {
+    let port = hs.services.get(SPRINGBOARD_RSD_SERVICE)?.port;
+    let mut tcp = tcp.clone();
+    tokio::time::timeout(ORIENTATION_QUERY_TIMEOUT, async move {
+        let stream = tcp.connect(port).await.ok()?;
+        let mut device = Idevice::new(Box::new(stream), LABEL);
+        device.rsd_checkin().await.ok()?;
+        let mut client = SpringBoardServicesClient::new(device);
+        let iface = client.get_interface_orientation().await.ok()?;
+        ScreenOrientation::from_interface_orientation(iface)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn open_uhid(conn: &mut Conn) -> Result<(Hid, Vec<HidSurface>)> {
     let (tcp, hs) = conn;
     let name = UniversalHidServiceClient::<Box<dyn ReadWrite>>::rsd_service_name();
     let port = hs
@@ -1464,12 +1562,12 @@ async fn open_uhid(conn: &mut Conn) -> Result<(Hid, usize)> {
         .await
         .map_err(tx("universalhid connect"))?;
     let mut u = Hid { xpc, acks };
-    let s = u
+    let surfaces = u
         .xpc
         .list_connected_services()
         .await
         .map_err(tx("list_connected_services"))?;
-    Ok((u, s.len()))
+    Ok((u, surfaces))
 }
 
 async fn open_indigo(conn: &mut Conn) -> Result<Indigo> {
@@ -1493,9 +1591,9 @@ async fn open_indigo(conn: &mut Conn) -> Result<Indigo> {
     Ok(Indigo { xpc, acks })
 }
 
-/// The HID clients (universal HID and Indigo) over the tunnel, and how many
-/// HID surfaces the phone lists.
-async fn open_input(conn: &mut Conn) -> Result<(Hid, Indigo, usize)> {
+/// The HID clients (universal HID and Indigo) over the tunnel, and the HID
+/// surfaces the phone lists.
+async fn open_input(conn: &mut Conn) -> Result<(Hid, Indigo, Vec<HidSurface>)> {
     let (u, surfaces) = open_uhid(conn).await?;
     let i = open_indigo(conn).await?;
     Ok((u, i, surfaces))
@@ -2278,11 +2376,120 @@ enum InputKind {
 }
 
 impl Session {
-    /// Convert logical points (top-left origin) into 0..=65535 HID coordinates.
+    /// Active logical screen size in points for the currently visible display
+    /// and orientation, falling back to static lockdown [`PhoneInfo::points`].
+    #[must_use]
+    pub fn active_screen_points(&self) -> (f64, f64) {
+        let base = self
+            .active_screen_points
+            .or_else(|| {
+                display::select_active_display(
+                    &self.displays,
+                    Some(self.display_id),
+                    None,
+                    self.phone.screen.scale,
+                )
+                .and_then(|d| d.logical_points(self.phone.screen.scale))
+            })
+            .unwrap_or_else(|| self.phone.points());
+        if self.orientation.is_landscape() && base.0 < base.1 {
+            (base.1, base.0)
+        } else {
+            base
+        }
+    }
+
+    /// Current tracked screen orientation.
+    #[must_use]
+    pub const fn orientation(&self) -> ScreenOrientation {
+        self.orientation
+    }
+
+    /// Active CoreDevice [`DigitizerTarget`] (`MainScreen` on primary display,
+    /// or `Display(id)` when a secondary display is active).
+    #[must_use]
+    pub fn active_digitizer_target(&self) -> DigitizerTarget {
+        if self.is_secondary_display_active()
+            && self.display_id != stream::DEFAULT_DISPLAY_ID
+            && let Ok(id) = u64::try_from(self.display_id)
+            && id > 0
+        {
+            return DigitizerTarget::Display(id);
+        }
+        DigitizerTarget::MainScreen
+    }
+
+    /// Rotate the device 90 degrees via CoreDevice `OrientationService` and
+    /// update the session's tracked orientation and active logical bounds.
+    pub async fn rotate(&mut self, direction: RotationDirection) -> Result<OrientationState> {
+        let state = guarded(
+            &mut self.conn,
+            &mut self.poisoned,
+            "rotate",
+            VERB_TIMEOUT,
+            async |(tcp, hs)| {
+                let mut client = OrientationServiceClient::connect_rsd(tcp, hs)
+                    .await
+                    .map_err(tx("orientation connect"))?;
+                client.rotate(direction).await.map_err(tx("rotate"))
+            },
+        )
+        .await?;
+        if let Some(orient) = ScreenOrientation::from_device_orientation(
+            &state.orientation,
+            &state.non_flat_orientation,
+        ) {
+            self.orientation = orient;
+            if let Some((w, h)) = self.active_screen_points {
+                let wants_landscape = orient.is_landscape();
+                if (wants_landscape && w < h) || (!wants_landscape && w > h) {
+                    self.active_screen_points = Some((h, w));
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    fn active_display_scale(&self) -> f64 {
+        display::select_active_display(
+            &self.displays,
+            Some(self.display_id),
+            self.active_screen_points,
+            self.phone.screen.scale,
+        )
+        .and_then(|d| d.scale)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(self.phone.screen.scale)
+    }
+
+    fn active_display_state(&self) -> display::ActiveDisplayState {
+        display::resolve_active_display_state(
+            self.allow_alternate_displays,
+            &self.displays,
+            false,
+            self.display_id,
+            self.active_screen_points,
+            self.phone.points(),
+            self.phone.screen.scale,
+        )
+    }
+
+    fn is_secondary_display_active(&self) -> bool {
+        self.active_display_state().secondary_active
+    }
+
+    /// Convert logical points (top-left origin) into 0..=65535 HID coordinates,
+    /// using the active display bounds and live orientation transform.
     fn to_hid(&self, x: f64, y: f64) -> (u16, u16) {
-        let (w, h) = self.phone.points();
-        let c = |v: f64| v.round().clamp(0.0, 65535.0) as u16;
-        (c(x / w * 65535.0), c(y / h * 65535.0))
+        let (w, h) = self.active_screen_points();
+        display::point_to_hid(x, y, w, h, self.orientation)
+    }
+
+    /// Convert logical points (top-left origin) into pixel coordinates for
+    /// `IndigoHidClient::send_digitizer` on the active display.
+    fn to_digitizer_px(&self, x: f64, y: f64) -> (f64, f64) {
+        let (w, h) = self.active_screen_points();
+        display::point_to_digitizer_px(x, y, w, h, self.active_display_scale(), self.orientation)
     }
 
     async fn settle(&self, gap: Duration) -> Duration {
@@ -2373,6 +2580,20 @@ impl Session {
         Err(Error::new(e.code, format!("{}; {next}", e.message)))
     }
 
+    fn update_surfaces(&mut self, surfaces: Vec<HidSurface>) {
+        let count = surfaces.len();
+        self.hid_surfaces = surfaces;
+        self.allow_alternate_displays = count >= display::MULTI_DISPLAY_MIN_SURFACES
+            || self.displays.len() > 1
+            || display::is_foldable_model(&self.phone.model);
+        if !self.allow_alternate_displays {
+            self.display_id = stream::DEFAULT_DISPLAY_ID;
+        }
+        if let Some(st) = self.stream.as_mut() {
+            st.set_allow_alternate_displays(self.allow_alternate_displays);
+        }
+    }
+
     async fn reopen_uhid(&mut self) -> Result<()> {
         // INVARIANT: drop old UHID before dialing a new one so TCP FIN lands first.
         self.uhid = None;
@@ -2384,8 +2605,10 @@ impl Session {
             async |conn| open_uhid(conn).await,
         )
         .await?;
+        let count = surfaces.len();
         self.uhid = Some(u);
-        log::info!("reopened universal HID ({surfaces} surfaces)");
+        self.update_surfaces(surfaces);
+        log::info!("reopened universal HID ({count} surfaces)");
         Ok(())
     }
 
@@ -2405,17 +2628,232 @@ impl Session {
         Ok(())
     }
 
+    async fn refresh_display_metadata(&mut self) -> bool {
+        let Some(conn) = self.conn.as_mut() else {
+            return false;
+        };
+        let discovered = discover_displays(conn).await;
+        let fresh = !discovered.is_empty();
+        if fresh {
+            self.displays = discovered;
+            if self.displays.len() > 1 {
+                self.allow_alternate_displays = true;
+            }
+            let ids = display::candidate_stream_display_ids(&self.displays);
+            if let Some(st) = self.stream.as_mut() {
+                st.set_allow_alternate_displays(self.allow_alternate_displays);
+                st.set_candidate_display_ids(ids);
+            }
+        }
+        if let Some(orient) = query_interface_orientation(conn).await {
+            self.orientation = orient;
+        } else if let Some(orient) = display::select_active_display(
+            &self.displays,
+            Some(self.display_id),
+            self.active_screen_points,
+            self.phone.screen.scale,
+        )
+        .and_then(|d| d.orientation)
+        {
+            self.orientation = orient;
+        }
+        fresh
+    }
+
+    async fn switch_stream_display(&mut self, target_display_id: i64) -> Result<i64> {
+        if let Some(p) = &self.poisoned {
+            return Err(Error::new("poisoned", p.clone()));
+        }
+        if let Some(st) = self.stream.as_mut() {
+            if st.display_id() == target_display_id {
+                self.display_id = target_display_id;
+                return Ok(target_display_id);
+            }
+            *self.keyframes.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            match tokio::time::timeout(
+                REFRESH_TIMEOUT,
+                st.switch_display_in_place(target_display_id),
+            )
+            .await
+            {
+                Ok(Ok(active)) => {
+                    self.display_id = active;
+                    self.rejected_display_ids = st.rejected_display_ids().to_vec();
+                    *self.keyframes.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(st.keyframes());
+                    return Ok(active);
+                }
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "display stream switch to display_id={target_display_id} failed ({e}); reconnecting"
+                    );
+                    self.rejected_display_ids = st.rejected_display_ids().to_vec();
+                }
+                Err(_) => {
+                    log::warn!(
+                        "display stream switch to display_id={target_display_id} timed out after {} ms; reconnecting",
+                        REFRESH_TIMEOUT.as_millis()
+                    );
+                }
+            }
+            self.stream = None;
+        }
+        self.display_id = target_display_id;
+        let _ = self.start_stream(StreamStart::Restart).await?;
+        Ok(self.display_id)
+    }
+
+    async fn prepare_touch_route(&mut self, coords: &[(f64, f64)]) -> Result<display::TouchRoute> {
+        if !self.allow_alternate_displays {
+            return Ok(display::TouchRoute::UniversalTouchscreen {
+                service_id: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+            });
+        }
+        self.input_ready().await?;
+
+        let stream_stalled_on_primary = self.stream.as_ref().is_some_and(|st| {
+            st.display_id() == stream::DEFAULT_DISPLAY_ID
+                && st.stats().video_rtp_datagrams() == 0
+                && st.stats().audio_rx_datagrams > 0
+        });
+        let primary_points = self.phone.points();
+        let mut plan = display::plan_touch_route(
+            self.allow_alternate_displays,
+            &self.displays,
+            false,
+            self.display_id,
+            self.active_screen_points,
+            primary_points,
+            self.phone.screen.scale,
+            self.orientation,
+            coords,
+            stream_stalled_on_primary,
+            &self.hid_surfaces,
+        );
+
+        let ax_disagrees_with_display = self.active_screen_points.is_some_and(|ax| {
+            plan.logical_points
+                .is_some_and(|pts| !display::bounds_match_display(ax, pts))
+        });
+        let cached_secondary_active = self.displays.iter().any(|d| {
+            d.active == Some(true) && !d.is_primary(primary_points, self.phone.screen.scale)
+        });
+        if self.displays.is_empty()
+            || plan.secondary_active
+            || cached_secondary_active
+            || self.display_id != stream::DEFAULT_DISPLAY_ID
+            || ax_disagrees_with_display
+        {
+            let displays_fresh = self.refresh_display_metadata().await;
+            plan = display::plan_touch_route(
+                self.allow_alternate_displays,
+                &self.displays,
+                displays_fresh,
+                self.display_id,
+                self.active_screen_points,
+                primary_points,
+                self.phone.screen.scale,
+                self.orientation,
+                coords,
+                stream_stalled_on_primary,
+                &self.hid_surfaces,
+            );
+        }
+
+        if plan.secondary_active {
+            if let Some(target_id) = plan.switch_to_display_id {
+                let _ = self.switch_stream_display(target_id).await;
+            } else if plan.needs_secondary_probe {
+                let has_secondary_surface =
+                    display::secondary_touchscreen_service_id(&self.hid_surfaces).is_some();
+                let candidates: Vec<i64> = display::candidate_stream_display_ids(&self.displays)
+                    .into_iter()
+                    .filter(|&id| {
+                        id != stream::DEFAULT_DISPLAY_ID
+                            && (id > 0 || has_secondary_surface)
+                            && !self.rejected_display_ids.contains(&id)
+                    })
+                    .collect();
+                for candidate in candidates {
+                    if let Ok(active) = self.switch_stream_display(candidate).await
+                        && active != stream::DEFAULT_DISPLAY_ID
+                        && (active > 0 || has_secondary_surface)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if self.active_screen_points.is_none()
+                && let Some(conn) = self.conn.as_mut()
+                && let Ok(status) = stream::query_media_stream_server_status(conn).await
+            {
+                let status_displays = display::parse_media_support_displays(&status);
+                if let Some(pts) = display::select_active_display(
+                    &status_displays,
+                    Some(self.display_id),
+                    None,
+                    self.phone.screen.scale,
+                )
+                .and_then(|d| d.logical_points(self.phone.screen.scale))
+                {
+                    self.active_screen_points = Some(pts);
+                }
+            }
+        } else {
+            if let Some(primary_id) = plan.switch_to_display_id {
+                self.switch_stream_display(primary_id).await?;
+                self.active_display_unique_id = plan.unique_id;
+            } else if plan.unique_id.is_some() {
+                self.active_display_unique_id = plan.unique_id;
+            }
+            if self
+                .active_screen_points
+                .is_some_and(|pts| !display::bounds_match_display(pts, primary_points))
+            {
+                self.active_screen_points = plan.logical_points;
+            }
+        }
+
+        display::resolve_touch_route(plan.secondary_active, self.display_id, &self.hid_surfaces)
+    }
+
     /// Tap at a point (points, top-left origin).
     pub async fn tap(&mut self, x: f64, y: f64) -> Result<()> {
-        let (hx, hy) = self.to_hid(x, y);
-        self.hid("tap", async |u| hid::tap(u, hx, hy).await).await
+        match self.prepare_touch_route(&[(x, y)]).await? {
+            display::TouchRoute::UniversalTouchscreen { service_id } => {
+                let (hx, hy) = self.to_hid(x, y);
+                self.hid("tap", async |u| hid::tap(u, service_id, hx, hy).await)
+                    .await
+            }
+            display::TouchRoute::IndigoDigitizer { target } => {
+                let pt = self.to_digitizer_px(x, y);
+                self.indigo("tap", VERB_TIMEOUT, async |i| {
+                    hid::indigo_tap(i, pt, target).await
+                })
+                .await
+            }
+        }
     }
 
     /// Long press at a point for `ms` (clamped to 300..3000).
     pub async fn long_press(&mut self, x: f64, y: f64, ms: u32) -> Result<()> {
-        let (hx, hy) = self.to_hid(x, y);
-        self.hid("long press", async |u| hid::long_press(u, hx, hy, ms).await)
-            .await
+        match self.prepare_touch_route(&[(x, y)]).await? {
+            display::TouchRoute::UniversalTouchscreen { service_id } => {
+                let (hx, hy) = self.to_hid(x, y);
+                self.hid("long press", async |u| {
+                    hid::long_press(u, service_id, hx, hy, ms).await
+                })
+                .await
+            }
+            display::TouchRoute::IndigoDigitizer { target } => {
+                let pt = self.to_digitizer_px(x, y);
+                self.indigo("long press", VERB_TIMEOUT, async |i| {
+                    hid::indigo_long_press(i, pt, ms, target).await
+                })
+                .await
+            }
+        }
     }
 
     /// Swipe or drag between two points (top-left origin, in logical points):
@@ -2435,10 +2873,25 @@ impl Session {
             opts.catch_after_ms,
             opts.catch_hold_ms,
         );
-        let a = self.to_hid(x1, y1);
-        let b = self.to_hid(x2, y2);
-        self.hid("swipe", async |u| hid::drag(u, a, b, &spec).await)
-            .await
+        match self.prepare_touch_route(&[(x1, y1), (x2, y2)]).await? {
+            display::TouchRoute::UniversalTouchscreen { service_id } => {
+                let a = self.to_hid(x1, y1);
+                let b = self.to_hid(x2, y2);
+                self.hid("swipe", async |u| {
+                    hid::drag(u, service_id, a, b, &spec).await
+                })
+                .await
+            }
+            display::TouchRoute::IndigoDigitizer { target } => {
+                let a = self.to_digitizer_px(x1, y1);
+                let b = self.to_digitizer_px(x2, y2);
+                self.indigo("swipe", VERB_TIMEOUT, async |i| {
+                    hid::indigo_drag(i, a, b, &spec, target).await
+                })
+                .await?;
+                Ok(None)
+            }
+        }
     }
 
     /// Press a hardware button (`Home`, `Lock`, `VolumeUp`, `VolumeDown`).
@@ -2607,22 +3060,58 @@ impl Session {
     }
 
     /// Capture a PNG screenshot via `ScreenCaptureService`.
+    ///
+    /// On dual-display foldables, selects the active `displayUniqueID` and
+    /// probes alternate displays if the primary capture returns a solid-black
+    /// outer-display frame. Single-display devices capture directly without
+    /// extra probes so intentionally dark screens still succeed.
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>> {
-        guarded(
-            &mut self.conn,
-            &mut self.poisoned,
-            "screenshot",
-            VERB_TIMEOUT,
-            async |(tcp, hs)| {
-                let mut c = ScreenCaptureServiceClient::connect_rsd(tcp, hs)
-                    .await
-                    .map_err(tx("screencapture connect"))?;
-                c.take_screenshot(None, ImageFormat::Png)
-                    .await
-                    .map_err(tx("take_screenshot"))
+        if !self.allow_alternate_displays && self.displays.len() <= 1 {
+            return guarded(
+                &mut self.conn,
+                &mut self.poisoned,
+                "screenshot",
+                VERB_TIMEOUT,
+                async |(tcp, hs)| {
+                    let mut c = ScreenCaptureServiceClient::connect_rsd(tcp, hs)
+                        .await
+                        .map_err(tx("screencapture connect"))?;
+                    c.take_screenshot(None, ImageFormat::Png)
+                        .await
+                        .map_err(tx("take_screenshot"))
+                },
+            )
+            .await;
+        }
+
+        let cached_unique_id = self.active_display_unique_id.clone();
+        let stream_display_id = self.display_id;
+        let ax_bounds = self.active_screen_points;
+        let primary_points = self.phone.points();
+        let fallback_scale = self.phone.screen.scale;
+        let allow_alternate_displays = self.allow_alternate_displays;
+        let stream_primary_dark = self.stream.as_ref().is_some_and(|st| {
+            st.display_id() == stream::DEFAULT_DISPLAY_ID
+                && st.stats().video_rtp_datagrams() == 0
+                && st.stats().audio_rx_datagrams > 0
+        });
+        let outcome = display::capture_multi_display_screenshot(
+            self,
+            display::CaptureContext {
+                cached_unique_id: cached_unique_id.as_deref(),
+                stream_display_id,
+                ax_bounds,
+                primary_points,
+                fallback_scale,
+                allow_alternate_displays,
+                stream_primary_dark,
             },
         )
-        .await
+        .await?;
+        if outcome.unique_id.is_some() {
+            self.active_display_unique_id = outcome.unique_id;
+        }
+        Ok(outcome.png)
     }
 
     /// Capture a PNG screenshot (alias for [`Session::screenshot_png`]).
@@ -2723,10 +3212,64 @@ impl Session {
         if self.poisoned.is_some() {
             self.ax.reset();
         }
-        let (value, mut timing, used_ask) = r?;
+        let (mut value, mut timing, used_ask, raw_screen, frames) = r?;
         timing.settle_ms = settle.as_millis() as u64;
         timing.since_verb_ms = since_verb_ms;
         self.last_read = Some(timing);
+
+        if raw_screen.0.is_finite()
+            && raw_screen.1.is_finite()
+            && raw_screen.0 > 0.0
+            && raw_screen.1 > 0.0
+        {
+            let should_query_orient = self.allow_alternate_displays
+                || raw_screen.0 > raw_screen.1
+                || self.orientation != ScreenOrientation::Portrait
+                || display::frames_extend_past_short_edge(raw_screen, &frames);
+            let live_orient = if should_query_orient {
+                match self.conn.as_mut() {
+                    Some(conn) => query_interface_orientation(conn).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let metadata_orient = display::select_active_display(
+                &self.displays,
+                Some(self.display_id),
+                Some(raw_screen),
+                self.phone.screen.scale,
+            )
+            .and_then(|d| d.orientation);
+            let allow_aspect_heuristic = self.allow_alternate_displays
+                && !display::bounds_match_display(raw_screen, self.phone.points());
+            let reconciled = display::reconcile_ax_layout(
+                raw_screen,
+                &frames,
+                live_orient,
+                metadata_orient,
+                self.orientation,
+                allow_aspect_heuristic,
+            );
+            self.orientation = reconciled.orientation;
+            let (w, h) = reconciled.screen;
+            if let Some(bounds) = value
+                .pointer_mut("/device_context/screen_bounds")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                bounds.insert("width".into(), serde_json::json!(w.round() as i64));
+                bounds.insert("height".into(), serde_json::json!(h.round() as i64));
+            }
+
+            if self.allow_alternate_displays
+                && let Some(prev) = self.active_screen_points
+                && !display::bounds_match_display(prev, (w, h))
+            {
+                self.active_display_unique_id = None;
+            }
+            self.active_screen_points = Some((w, h));
+        }
+
         Ok((value, used_ask))
     }
 
@@ -2868,7 +3411,7 @@ impl Session {
             self.lock_suspected = true;
             return Ok("passcode_required");
         }
-        let (w, h) = self.phone.points();
+        let (w, h) = self.active_screen_points();
         let mut attempted = false;
         for attempt in 0..2 {
             if !has_remaining(soft_deadline, WAKE_ATTEMPT_MIN_REMAINING) {
@@ -2996,10 +3539,32 @@ impl Session {
     async fn start_stream(&mut self, how: StreamStart) -> Result<Duration> {
         let began = Instant::now();
         let sinks = &self.sinks;
+        let display_id = if self.allow_alternate_displays {
+            self.display_id
+        } else {
+            stream::DEFAULT_DISPLAY_ID
+        };
+        let candidate_ids = display::candidate_stream_display_ids(&self.displays);
+        let rejected = &self.rejected_display_ids;
+        let allow_alternate = self.allow_alternate_displays;
         let st = start_display(&mut self.conn, &mut self.poisoned, how, async |conn| {
-            stream::start(conn, sinks.clone()).await
+            stream::start(
+                conn,
+                sinks.clone(),
+                display_id,
+                &candidate_ids,
+                rejected,
+                allow_alternate,
+            )
+            .await
         })
         .await?;
+        self.display_id = if self.allow_alternate_displays {
+            st.display_id()
+        } else {
+            stream::DEFAULT_DISPLAY_ID
+        };
+        self.rejected_display_ids = st.rejected_display_ids().to_vec();
         *self.keyframes.lock().unwrap_or_else(|p| p.into_inner()) = Some(st.keyframes());
         self.stream = Some(st);
         Ok(began.elapsed())
@@ -3008,8 +3573,9 @@ impl Session {
     /// Probe existing HID connections and reopen them only if unresponsive.
     async fn resume_input(&mut self) -> Result<bool> {
         let (conn, poisoned) = (&mut self.conn, &mut self.poisoned);
-        resume_input(&mut self.uhid, &mut self.indigo, probe_uhid, async || {
-            let (u, i, _) = guarded(
+        let mut reopened_surfaces: Option<Vec<HidSurface>> = None;
+        let reopened = resume_input(&mut self.uhid, &mut self.indigo, probe_uhid, async || {
+            let (u, i, surfaces) = guarded(
                 conn,
                 poisoned,
                 "input reconnect",
@@ -3017,9 +3583,14 @@ impl Session {
                 async |conn| open_input(conn).await,
             )
             .await?;
+            reopened_surfaces = Some(surfaces);
             Ok((u, i))
         })
-        .await
+        .await?;
+        if let Some(surfaces) = reopened_surfaces {
+            self.update_surfaces(surfaces);
+        }
+        Ok(reopened)
     }
 
     /// Restart the media stream in place on its existing `displayservice`
@@ -3034,17 +3605,29 @@ impl Session {
             *self.keyframes.lock().unwrap_or_else(|p| p.into_inner()) = None;
             match tokio::time::timeout(REFRESH_TIMEOUT, st.restart_in_place()).await {
                 Ok(Ok(())) => {
+                    self.display_id = if self.allow_alternate_displays {
+                        st.display_id()
+                    } else {
+                        stream::DEFAULT_DISPLAY_ID
+                    };
+                    self.rejected_display_ids = st.rejected_display_ids().to_vec();
                     *self.keyframes.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(st.keyframes());
                     return Ok(None);
                 }
                 Ok(Err(e)) => {
+                    self.display_id = st.reconnect_display_id();
+                    self.rejected_display_ids = st.rejected_display_ids().to_vec();
                     log::warn!("display stream restart in place failed ({e}); reconnecting")
                 }
-                Err(_) => log::warn!(
-                    "display stream restart in place timed out after {} ms; reconnecting",
-                    REFRESH_TIMEOUT.as_millis()
-                ),
+                Err(_) => {
+                    self.display_id = st.reconnect_display_id();
+                    self.rejected_display_ids = st.rejected_display_ids().to_vec();
+                    log::warn!(
+                        "display stream restart in place timed out after {} ms; reconnecting",
+                        REFRESH_TIMEOUT.as_millis()
+                    )
+                }
             }
             self.stream = None;
             return self.start_stream(how).await.map(Some);
@@ -3132,6 +3715,39 @@ impl Session {
         self.uhid = None;
         self.indigo = None;
         self.conn = None;
+    }
+}
+
+impl display::ScreenshotCaptureBackend for Session {
+    fn displays(&self) -> &[display::DisplayDescriptor] {
+        &self.displays
+    }
+
+    async fn take_screenshot(&mut self, display_unique_id: Option<&str>) -> Result<Vec<u8>> {
+        let uid = display_unique_id.map(ToString::to_string);
+        guarded(
+            &mut self.conn,
+            &mut self.poisoned,
+            "screenshot",
+            VERB_TIMEOUT,
+            async |(tcp, hs)| {
+                let mut c = ScreenCaptureServiceClient::connect_rsd(tcp, hs)
+                    .await
+                    .map_err(tx("screencapture connect"))?;
+                c.take_screenshot(uid.as_deref(), ImageFormat::Png)
+                    .await
+                    .map_err(tx("take_screenshot"))
+            },
+        )
+        .await
+    }
+
+    async fn refresh_display_metadata(&mut self) -> bool {
+        Session::refresh_display_metadata(self).await
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some()
     }
 }
 

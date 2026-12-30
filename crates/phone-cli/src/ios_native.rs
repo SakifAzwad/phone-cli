@@ -1422,7 +1422,7 @@ impl InProcessIosNativeDriver {
             .rt
             .block_on(session.snapshot(false, None))
             .map_err(|e| e.to_string())?;
-        let (w, h) = session.phone.points();
+        let (w, h) = session.active_screen_points();
         let fallback_size = points_to_screen_size(w, h);
         let _guard = self.rt.enter();
         let front_bundle = session
@@ -3329,5 +3329,36 @@ mod tests {
             matches!(trap.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "redirect target must never receive a request"
         );
+    }
+
+    #[test]
+    fn parse_native_snapshot_json_preserves_unfolded_landscape_bounds() {
+        let payload = serde_json::json!({
+            "a11y_tree": "Application, label: 'Settings'\n  Button, {{20.0, 489.0}, {360.0, 52.0}}, label: 'Battery'\n  Button, {{420.0, 326.0}, {447.0, 52.0}}, label: 'Battery Health'",
+            "phone_state": {
+                "currentApp": "Settings",
+                "packageName": "com.apple.Preferences"
+            },
+            "device_context": {
+                "screen_bounds": { "width": 951, "height": 669 }
+            }
+        });
+
+        let screen = parse_native_snapshot_json(
+            &payload,
+            Some(ScreenSize::new(466, 678)),
+            Some("com.apple.Preferences"),
+        )
+        .expect("unfolded snapshot should parse");
+
+        assert_eq!(screen.size, Some(ScreenSize::new(951, 669)));
+        assert_eq!(screen.app.as_deref(), Some("com.apple.Preferences"));
+        let right_col = screen
+            .elements
+            .iter()
+            .find(|el| el.text.as_deref() == Some("Battery Health"))
+            .expect("right-hand column button should be parsed");
+        assert_eq!(right_col.frame[0], 420);
+        assert_eq!(right_col.frame[0] + right_col.frame[2], 867);
     }
 }

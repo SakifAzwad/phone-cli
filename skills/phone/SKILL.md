@@ -21,7 +21,7 @@ If `phone` is not installed or no phone is connected yet, read `https://github.c
 
 ## Capabilities
 
-`phone-cli` ships all 24 flat CLI commands (`devices`, `doctor`, `snapshot`/`tree`, `read`, `tap`, `type`, `swipe`, `scroll`, `press`, `open`, `screenshot`, `browser`/`cdp`, `map`, `walk`, `live`, `record`, `watch`, `wda`, `setup vision`/`vision`, `android pair`, `skill`, `lease`, `daemon`, `mcp`), multi-device `formFactor` and `deviceOs` detection (including preserved `simctl` `deviceTypeIdentifier` for renamed Apple Simulators, Android TV, Fire TV, Wear OS, local `vphone-cli` 3.x guests, and Linux `x86sim` simulators), persistent warm local daemon (`phone daemon` + `--daemon`) with resident Android Helper DEX acceleration, serverless pure-Rust Direct ADB (`--direct-adb`, `phone android pair`) and embedded Linux `usbmuxd` (`--embedded-usbmuxd`), per-device TTL leases (`phone lease` + `--lease`/`--wait-secs`), Streamable HTTP MCP (`phone mcp --http`) and `phone mcp add`, opt-in zero-key local hybrid vision (`phone setup vision`, `--read tree|hybrid`, `--som` Set-of-Mark overlays), real device names with `phone devices rename` and `phone devices wifi`, smart ready-device auto-selection, combined `snapshot --screenshot` / `read --screenshot`, `phone live` overlays and Stop control, `--format <compact|markdown|json>` (alias `md`), multi-agent `phone skill install` auto-detection, all 4 embedded skill files, and all 16 MCP tool names (15 in `tools/list` plus `phone_cdp` alias).
+`phone-cli` ships all 27 flat CLI commands (`devices`, `doctor`, `snapshot`/`tree`, `read`, `tap`, `type`, `swipe`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, `browser`/`cdp`, `map`, `walk`, `live`, `record`, `watch`, `wda`, `setup vision`/`vision`, `android pair`, `skill`, `claim`, `release`, `lease`, `daemon`, `mcp`), multi-device `formFactor` and `deviceOs` detection (including preserved `simctl` `deviceTypeIdentifier` for renamed Apple Simulators, Android TV, Fire TV, Wear OS, local `vphone-cli` 3.x guests, and Linux `x86sim` simulators), persistent warm local daemon (`phone daemon` + `--daemon`) with resident Android Helper DEX acceleration, serverless pure-Rust Direct ADB (`--direct-adb`, `phone android pair`) and embedded Linux `usbmuxd` (`--embedded-usbmuxd`), per-device TTL leases (`phone claim` / `phone release` and `phone lease` + `--lease`/`--wait-secs`), Streamable HTTP MCP (`phone mcp --http`) and `phone mcp add`, opt-in zero-key local hybrid vision (`phone setup vision`, `--read tree|hybrid`, `--som` Set-of-Mark overlays), real device names with `phone devices rename` and `phone devices wifi`, smart ready-device auto-selection, combined `snapshot --screenshot` / `read --screenshot`, `phone live` overlays and Stop control, `--format <compact|markdown|json>` (alias `md`), multi-agent `phone skill install` auto-detection, all 4 embedded skill files, and all 16 MCP tool names (15 in `tools/list` plus `phone_cdp` alias).
 
 ## Connection paths
 
@@ -54,7 +54,7 @@ Every command accepts these flags:
 - `--daemon`: Route eligible local commands through the persistent warm local daemon (env `PHONE_CLI_DAEMON=1`).
 - `--daemon-sock <path>`: Override the daemon Unix socket path (env `PHONE_CLI_DAEMON_SOCK`).
 - `--session <name>`, `--id <name>`: Name the session state file. Defaults to an automatic per-device session stored under `~/.phone-cli/sessions/`.
-- `--lease <token>`: Supply an active device lease token returned by `phone lease acquire`.
+- `--lease <token>`: Supply an active device lease token returned by `phone claim` or `phone lease acquire`.
 - `--wait-secs <0..3600>`: Wait up to `N` seconds for a leased device to become free.
 - `--format <compact|markdown|json>`: Choose output format (`md` is an alias for `markdown`; `phone map show` also accepts `mermaid`).
 - `--json`: Output strict JSON instead of the default compact text format.
@@ -202,7 +202,9 @@ phone vision status
 phone android pair 192.168.1.42:37123 123456
 phone android pair 192.168.1.42:37123 --code-env ANDROID_PAIR_CODE
 
-# Coordinate multi-agent access with per-device TTL leases
+# Coordinate multi-agent access with single-driver device leases (claim/release or lease)
+phone claim <id-or-name> --ttl 120 --holder worker-1 --pid $$
+phone release <id-or-name> --token <token>
 phone lease acquire -d <id-or-name> --ttl-secs 120 --holder worker-1 --pid $$
 phone lease status
 phone --device <id-or-name> --lease <token> --wait-secs 30 snapshot -i

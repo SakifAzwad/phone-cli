@@ -23,10 +23,14 @@ const START_ADB_HINT: &str = "Start the adb server (adb start-server) and reconn
 const DEFAULT_ADB_TIMEOUT: Duration = Duration::from_secs(20);
 const FORM_FACTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const FOREGROUND_APP_TIMEOUT: Duration = Duration::from_secs(3);
+const DISPLAY_SIZE_TIMEOUT: Duration = Duration::from_secs(3);
 const FORM_FACTOR_PROBE_CMD: &str = r#"echo "ch=$(getprop ro.build.characteristics)"; echo "mf=$(getprop ro.product.manufacturer)"; echo "md=$(getprop ro.product.model)"; pm list features 2>/dev/null"#;
 /// Fixed `adb shell` command that reads the current resumed Android activity.
 pub const ANDROID_FOREGROUND_COMMAND: &str =
     "dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:'";
+/// Fixed `adb shell` command that reads the current size of each logical Android display.
+pub const ANDROID_DISPLAY_SIZE_COMMAND: &str =
+    "dumpsys window displays | grep -E 'mDisplayId=|cur='";
 /// Android system packages that host runtime permission prompts.
 pub const ANDROID_PERMISSION_PROMPT_PACKAGES: &[&str] = &[
     "com.google.android.permissioncontroller",
@@ -993,6 +997,35 @@ pub fn parse_wm_size(stdout: &str) -> Option<ScreenSize> {
         .or_else(|| parse_wm_size_prefix(stdout, "Physical size:"))
 }
 
+/// Parses the default display's `cur=<width>x<height>` from [`ANDROID_DISPLAY_SIZE_COMMAND`] output.
+///
+/// Unlike `wm size`, which always answers in the phone's natural orientation, `cur=` follows
+/// rotation and any `wm size` override. Lines printed before the first `mDisplayId=` count as the
+/// default display.
+#[must_use]
+pub fn parse_current_display_size(stdout: &str) -> Option<ScreenSize> {
+    let mut on_default_display = true;
+    for line in stdout.lines() {
+        if let Some((_, rest)) = line.split_once("mDisplayId=") {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            on_default_display = &rest[..digits] == "0";
+        }
+        if !on_default_display {
+            continue;
+        }
+        let size = line
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("cur="))
+            .and_then(|dims| dims.split_once('x'))
+            .and_then(|(w, h)| Some(ScreenSize::new(w.parse().ok()?, h.parse().ok()?)))
+            .filter(|size| size.width > 0 && size.height > 0);
+        if size.is_some() {
+            return size;
+        }
+    }
+    None
+}
+
 fn parse_wm_size_prefix(stdout: &str, prefix: &str) -> Option<ScreenSize> {
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -1027,28 +1060,30 @@ fn encode_adb_chunk(chunk: &str) -> String {
     out
 }
 
+/// Most characters typed by one `input text` call.
+///
+/// `input text` stamps every key when it starts, and Android silently drops keys older than about
+/// 10 seconds. A phone may type as few as 10 characters per second, so 50 leaves some margin.
+pub const MAX_INPUT_TEXT_CHARS: usize = 50;
+
 /// Encodes one ASCII line into `adb shell input text` argument chunks.
 ///
 /// Splits literal `%s` sequences across separate calls because Android's
-/// `input text` interprets `%s` as a space.
+/// `input text` interprets `%s` as a space, and keeps every call within
+/// [`MAX_INPUT_TEXT_CHARS`] so that long text is not dropped.
 #[must_use]
 pub fn encode_adb_text_args(text: &str) -> Vec<String> {
-    let parts: Vec<&str> = text.split("%s").collect();
-    parts
-        .iter()
-        .enumerate()
-        .map(|(idx, part)| {
-            let mut combined = String::new();
-            if idx > 0 {
-                combined.push('s');
-            }
-            combined.push_str(part);
-            if idx + 1 < parts.len() {
-                combined.push('%');
-            }
-            encode_adb_chunk(&combined)
-        })
-        .collect()
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    for ch in text.chars() {
+        if piece.chars().count() == MAX_INPUT_TEXT_CHARS || (ch == 's' && piece.ends_with('%')) {
+            pieces.push(encode_adb_chunk(&piece));
+            piece.clear();
+        }
+        piece.push(ch);
+    }
+    pieces.push(encode_adb_chunk(&piece));
+    pieces
 }
 
 /// Maps a named key string to its Android `KeyEvent` keycode.
@@ -1738,6 +1773,25 @@ impl AdbClient {
         parse_wm_size(&stdout).ok_or_else(|| {
             AdbError::Parse(format!("unrecognized wm size output: {}", stdout.trim()))
         })
+    }
+
+    /// Reads the default display size in its current orientation.
+    ///
+    /// Falls back to [`Self::wm_size`] when the window manager dump has no usable size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if both reads fail.
+    pub fn current_display_size(&self) -> Result<ScreenSize, AdbError> {
+        let current = self
+            .run_raw_with_timeout(
+                &["shell", ANDROID_DISPLAY_SIZE_COMMAND],
+                "shell dumpsys window displays",
+                self.timeout.min(DISPLAY_SIZE_TIMEOUT),
+            )
+            .ok()
+            .and_then(|out| parse_current_display_size(&String::from_utf8_lossy(&out.stdout)));
+        current.map_or_else(|| self.wm_size(), Ok)
     }
 
     /// Dumps the raw Android accessibility hierarchy XML via `uiautomator dump`.
@@ -2869,10 +2923,73 @@ adb-R5CX123._adb-tls-connect._tcp device product:b0q model:Pixel_9 transport_id:
     }
 
     #[test]
+    fn parses_current_display_size_of_the_default_display() {
+        let landscape = "  Display: mDisplayId=0 (organized)\n    init=1080x2400 420dpi mMinSizeOfResizeableTaskDp=220 cur=2400x1080 app=2298x1080 rng=1080x978-2400x2298\n";
+        assert_eq!(
+            parse_current_display_size(landscape),
+            Some(ScreenSize::new(2400, 1080))
+        );
+        let second_display_first = "  Display: mDisplayId=2\n    init=800x600 160dpi cur=800x600 app=800x600\n  Display: mDisplayId=0\n    init=1080x2400 420dpi base=720x1600 280dpi cur=720x1600 app=720x1520\n";
+        assert_eq!(
+            parse_current_display_size(second_display_first),
+            Some(ScreenSize::new(720, 1600))
+        );
+        assert_eq!(
+            parse_current_display_size("  Display: mDisplayId=0\n    cur=0x0 app=0x0\n"),
+            None
+        );
+        assert_eq!(parse_current_display_size(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_display_size_falls_back_to_wm_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub = write_stub_adb(
+            dir.path(),
+            r#"case "$*" in
+*"wm size"*) echo "Physical size: 720x1600" ;;
+esac"#,
+        );
+        let client = AdbClient::new("emulator-5554").with_adb_path(stub.to_str().expect("utf8"));
+        assert_eq!(
+            client.current_display_size().expect("size"),
+            ScreenSize::new(720, 1600)
+        );
+    }
+
+    #[test]
     fn encodes_adb_text_with_spaces_punctuation_and_percent_s() {
         assert_eq!(encode_adb_text_args("hello world"), vec!["hello%sworld"]);
         assert_eq!(encode_adb_text_args("a+b=c"), vec!["a\\+b\\=c"]);
         assert_eq!(encode_adb_text_args("100%safe"), vec!["100\\%", "safe"]);
+    }
+
+    #[test]
+    fn encodes_long_adb_text_in_short_complete_pieces() {
+        let text = format!("100%safe {}", "two words & 5% off, ".repeat(40));
+        let pieces = encode_adb_text_args(&text);
+        // What `input text` types for one piece: `%s` is a space, a backslash quotes the next char.
+        let typed = |piece: &str| {
+            let mut out = String::new();
+            let mut chars = piece.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '%' if chars.as_str().starts_with('s') => {
+                        chars.next();
+                        out.push(' ');
+                    }
+                    '\\' => out.extend(chars.next()),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        };
+        for piece in &pieces {
+            let len = typed(piece).chars().count();
+            assert!((1..=MAX_INPUT_TEXT_CHARS).contains(&len), "{len}: {piece}");
+        }
+        assert_eq!(pieces.iter().map(|p| typed(p)).collect::<String>(), text);
     }
 
     #[test]

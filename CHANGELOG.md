@@ -2,6 +2,20 @@
 
 Full release notes are on [GitHub Releases](https://github.com/lusor-ai/phone-cli/releases).
 
+## 0.7.2 (2026-12-30)
+
+### Added
+
+- **Device leases (`phone claim` and `phone release`) and agent-silent output.** Added top-level `phone claim` and `phone release` TTL lease commands (preserving explicit `--device` requirement for `--force`), agent-silent stderr and update-notice gating for non-TTY, CI, JSON, piped, and MCP runs, and one-paste setup prompts plus inline `AGENTS.md` snippets.
+
+### Fixed
+
+- **Daemon cross-command snapshot verification and bundled Android Helper DEX.** Rechecked warm in-memory snapshots against the live screen before dispatching refs or declarative selectors across separate CLI commands, ignored transient Android system-bar chrome flicker in continuity checks, and bundled the MIT Android Helper DEX (`android-engine/classes.dex`) in release tarballs with exclusive staging in `bin/phone.js` and `install.sh`. ([#14](https://github.com/lusor-ai/phone-cli/pull/14) by [@juanjosezap](https://github.com/juanjosezap), fixes [#12](https://github.com/lusor-ai/phone-cli/issues/12))
+- **Android long-text chunking.** Split `adb` and Direct ADB `input text` calls into 50-character chunks so Android `InputDispatcher` does not drop trailing characters past ~500 characters. ([#15](https://github.com/lusor-ai/phone-cli/pull/15) by [@juanjosezap](https://github.com/juanjosezap), fixes [#13](https://github.com/lusor-ai/phone-cli/issues/13))
+- **Direct ADB `-d <serial>` targeting.** Unified explicit Android serial checks so Direct ADB USB phones in `detected` state work with `-d <serial>` without requiring `--platform android`. ([#18](https://github.com/lusor-ai/phone-cli/pull/18) by [@juanjosezap](https://github.com/juanjosezap), fixes [#17](https://github.com/lusor-ai/phone-cli/issues/17))
+- **Rotated and non-default Android display sizing for scroll and swipe.** Queried the current display size (`dumpsys window displays` `cur=` with `wm size` fallback, plus Helper DEX `display`) when no snapshot is active so consecutive scrolls and swipes in landscape or non-1080x2400 screens stay in bounds across CLI, daemon, and `phone live`. ([#19](https://github.com/lusor-ai/phone-cli/pull/19) by [@SakifAzwad](https://github.com/SakifAzwad), fixes [#16](https://github.com/lusor-ai/phone-cli/issues/16))
+- **Foldable dual-display iPhone (`iPhone Duo` / `iPhone19,4`) unfolded support.** Prioritized the active unfolded display geometry and screenshot dimensions when dual-display iPhones unfold. (Reported by [@vladimirstibr](https://github.com/vladimirstibr), fixes [#11](https://github.com/lusor-ai/phone-cli/issues/11))
+
 ## 0.7.1 (2026-12-29)
 
 ### Added

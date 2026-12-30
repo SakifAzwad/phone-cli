@@ -40,11 +40,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::{
-    active_or_default_screen, active_screen_size, attach_snapshot_screenshot,
-    execute_engine_long_tap, execute_engine_open, execute_engine_press, execute_engine_scroll,
-    execute_engine_swipe, execute_engine_tap, execute_engine_type, finalize_screenshot_output,
-    format_snapshot_output, map_interact_error, open_warm_local_target,
-    resolve_warm_local_identity,
+    active_screen_size, attach_snapshot_screenshot, execute_engine_long_tap, execute_engine_open,
+    execute_engine_press, execute_engine_scroll, execute_engine_swipe, execute_engine_tap,
+    execute_engine_type, finalize_screenshot_output, format_snapshot_output, map_interact_error,
+    open_warm_local_target, resolve_warm_local_identity,
 };
 use crate::cli::{
     Command as CliCommand, DaemonAction, Direction, GlobalOptions, LongTapSpec, OutputFormat,
@@ -208,6 +207,10 @@ impl InteractBackend for BoxedWarmBackend {
         self.last_hybrid_summary = Some(hybrid.summary());
         self.last_screenshot_png = Some(png);
         Ok(hybrid.fusion.screen)
+    }
+
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        self.inner.current_screen_size()
     }
 
     fn tap(&mut self, point: Point) -> Result<(), String> {
@@ -2855,6 +2858,9 @@ fn run_warm_session_actor(
             continue;
         }
 
+        // INVARIANT: each CLI command is its own turn. The screen can change between commands, so a
+        // snapshot kept in memory needs the same live check as one restored from disk.
+        session.engine.begin_turn();
         let response = execute_op_on_warm_session(&mut session, &msg.global, msg.op);
 
         let persisted = PersistedSession {
@@ -3108,11 +3114,9 @@ fn execute_op_on_warm_session(
         }
         DaemonOpWire::Scroll { direction, amount } => {
             let dir = Direction::parse(&direction)?;
-            let screen = if session.platform == TargetPlatform::MacOs {
-                active_screen_size(&session.engine).unwrap_or(crate::macos::DEFAULT_MACOS_SCREEN)
-            } else {
-                active_or_default_screen(&session.engine)
-            };
+            // Only the macOS backend has a scroll wheel. Touch backends ignore this size.
+            let screen =
+                active_screen_size(&session.engine).unwrap_or(crate::macos::DEFAULT_MACOS_SCREEN);
             if let Some(res) = session
                 .engine
                 .backend_mut()

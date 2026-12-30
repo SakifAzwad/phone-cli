@@ -409,6 +409,14 @@ pub trait InteractBackend {
     /// Returns a descriptive error string when the device read fails.
     fn read_screen(&mut self) -> Result<RawScreen, String>;
 
+    /// Reads the current display size in the orientation the screen has now.
+    ///
+    /// Used to place directional swipes and scrolls when no snapshot is active. Defaults to
+    /// `None` for drivers that cannot answer without a full screen read.
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        None
+    }
+
     /// Taps the given coordinates.
     ///
     /// # Errors
@@ -596,10 +604,63 @@ fn opt_str_eq(a: Option<&str>, b: Option<&str>) -> bool {
     a.unwrap_or("") == b.unwrap_or("")
 }
 
-fn is_snapshot_continuous(restored: &SnapshotScreen, live: &RawScreen, target_idx: usize) -> bool {
+fn frames_intersect(a: Frame, b: Frame) -> bool {
+    let [ax, ay, aw, ah] = a;
+    let [bx, by, bw, bh] = b;
+    if aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 {
+        return false;
+    }
+    let ax1 = i64::from(ax);
+    let ay1 = i64::from(ay);
+    let ax2 = ax1 + i64::from(aw);
+    let ay2 = ay1 + i64::from(ah);
+    let bx1 = i64::from(bx);
+    let by1 = i64::from(by);
+    let bx2 = bx1 + i64::from(bw);
+    let by2 = by1 + i64::from(bh);
+    ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
+}
+
+fn is_transient_system_bar_chrome(
+    platform: Platform,
+    el: &InteractElement,
+    target_frame: Option<Frame>,
+) -> bool {
+    if platform != Platform::Android {
+        return false;
+    }
+    matches!(
+        el.id.as_deref(),
+        Some("android:id/navigationBarBackground" | "android:id/statusBarBackground")
+    ) && el.class == "android.view.View"
+        && el
+            .text
+            .as_deref()
+            .is_none_or(|t| trim_js_whitespace(t).is_empty())
+        && el
+            .desc
+            .as_deref()
+            .is_none_or(|d| trim_js_whitespace(d).is_empty())
+        && el
+            .value
+            .as_deref()
+            .is_none_or(|v| trim_js_whitespace(v).is_empty())
+        && el.checked.is_none()
+        && el.selected != Some(true)
+        && el.focused != Some(true)
+        && el.range.is_none()
+        && target_frame.is_none_or(|tf| !frames_intersect(el.frame, tf))
+}
+
+fn is_snapshot_continuous(
+    platform: Platform,
+    restored: &SnapshotScreen,
+    live: &RawScreen,
+    target_idx: usize,
+) -> bool {
     let restored_app = restored.app.as_deref().map_or("", trim_js_whitespace);
     let live_app = live.app.as_deref().map_or("", trim_js_whitespace);
-    if restored_app != live_app || (restored_app.is_empty() && restored.elements.is_empty()) {
+    if restored_app != live_app {
         return false;
     }
     let (Some(restored_size), Some(live_size)) = (restored.size, live.size) else {
@@ -608,34 +669,58 @@ fn is_snapshot_continuous(restored: &SnapshotScreen, live: &RawScreen, target_id
     if restored_size.width == 0 || restored_size.height == 0 || restored_size != live_size {
         return false;
     }
-    if restored.elements.len() != live.elements.len() {
-        return false;
-    }
-    for (idx, (a, b)) in restored
+
+    let target_frame = restored.elements.get(target_idx).map(|el| el.frame);
+    let filter_chrome = platform == Platform::Android
+        && !restored
+            .elements
+            .get(target_idx)
+            .is_some_and(|el| is_transient_system_bar_chrome(platform, el, None));
+
+    let mut restored_iter = restored
         .elements
         .iter()
-        .zip(live.elements.iter())
         .enumerate()
-    {
-        if !opt_str_eq(a.text.as_deref(), b.text.as_deref())
-            || !opt_str_eq(a.desc.as_deref(), b.desc.as_deref())
-            || !opt_str_eq(a.id.as_deref(), b.id.as_deref())
-            || a.class != b.class
-            || (idx == target_idx && !opt_str_eq(a.value.as_deref(), b.value.as_deref()))
-            || a.checked != b.checked
-            || a.selected.unwrap_or(false) != b.selected.unwrap_or(false)
-            || a.disabled.unwrap_or(false) != b.disabled.unwrap_or(false)
-            || !same_slider_range(a.range, b.range)
-        {
-            return false;
-        }
-        for k in 0..4 {
-            if (i64::from(a.frame[k]) - i64::from(b.frame[k])).abs() > 1 {
-                return false;
+        .filter(|(_, el)| {
+            !filter_chrome || !is_transient_system_bar_chrome(platform, el, target_frame)
+        })
+        .peekable();
+
+    if restored_app.is_empty() && restored_iter.peek().is_none() {
+        return false;
+    }
+
+    let mut live_iter = live
+        .elements
+        .iter()
+        .filter(|el| !filter_chrome || !is_transient_system_bar_chrome(platform, el, target_frame));
+
+    loop {
+        match (restored_iter.next(), live_iter.next()) {
+            (None, None) => return true,
+            (Some((orig_idx, a)), Some(b)) => {
+                if !opt_str_eq(a.text.as_deref(), b.text.as_deref())
+                    || !opt_str_eq(a.desc.as_deref(), b.desc.as_deref())
+                    || !opt_str_eq(a.id.as_deref(), b.id.as_deref())
+                    || a.class != b.class
+                    || (orig_idx == target_idx
+                        && !opt_str_eq(a.value.as_deref(), b.value.as_deref()))
+                    || a.checked != b.checked
+                    || a.selected.unwrap_or(false) != b.selected.unwrap_or(false)
+                    || a.disabled.unwrap_or(false) != b.disabled.unwrap_or(false)
+                    || !same_slider_range(a.range, b.range)
+                {
+                    return false;
+                }
+                for k in 0..4 {
+                    if (i64::from(a.frame[k]) - i64::from(b.frame[k])).abs() > 1 {
+                        return false;
+                    }
+                }
             }
+            _ => return false,
         }
     }
-    true
 }
 
 /// Matches elements in `elements` against a 0-based declarative [`Selector`].
@@ -771,6 +856,14 @@ impl<B: InteractBackend> InteractEngine<B> {
         }
     }
 
+    /// Marks a snapshot kept from an earlier turn as unverified, as [`Self::restore_persisted`] does.
+    ///
+    /// Call this at the start of each turn when one engine outlives a single command, so the
+    /// screen is read again before a ref or selector from that snapshot is used.
+    pub fn begin_turn(&mut self) {
+        self.restored_unverified = self.active_snapshot.is_some();
+    }
+
     /// Invalidates the active snapshot without losing the monotonic `seq` floor.
     pub fn invalidate(&mut self) {
         self.active_snapshot = None;
@@ -904,10 +997,10 @@ impl<B: InteractBackend> InteractEngine<B> {
                     return Err(InteractError::Driver(err));
                 }
             };
-            let continuous = self
-                .active_snapshot
-                .as_ref()
-                .is_some_and(|restored| is_snapshot_continuous(restored, &live, element_idx));
+            let platform = self.backend.platform();
+            let continuous = self.active_snapshot.as_ref().is_some_and(|restored| {
+                is_snapshot_continuous(platform, restored, &live, element_idx)
+            });
             if !continuous {
                 let fresh = self.adopt_raw_screen(live).clone();
                 let current_seq = fresh.seq;
@@ -1808,6 +1901,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn rejects_cross_turn_ref_on_target_value_change_app_change_or_sibling_structural_drift() {
         let mut clock = sample_el(
             "Clock",
@@ -1915,7 +2009,12 @@ mod tests {
             elements: Vec::new(),
             formatted: None,
         };
-        assert!(!is_snapshot_continuous(&empty_snap, &empty_live, 0));
+        assert!(!is_snapshot_continuous(
+            Platform::Android,
+            &empty_snap,
+            &empty_live,
+            0
+        ));
     }
 
     #[test]
@@ -1980,5 +2079,404 @@ mod tests {
                 Call::TypeText("targeted".to_string(), false),
             ]
         );
+    }
+
+    #[test]
+    fn ignores_transient_android_system_bar_chrome_flicker_while_preserving_target_value_checks() {
+        let status_bar = sample_el(
+            "   ",
+            Some("\u{00A0}"),
+            Some("android:id/statusBarBackground"),
+            "android.view.View",
+            [0, 0, 1080, 96],
+        );
+        let nav_bar = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        let mut save_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "android.widget.Button",
+            [100, 500, 400, 120],
+        );
+        save_btn.value = Some("ready".to_string());
+
+        let mut turn1_with_bars = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![status_bar.clone(), save_btn.clone(), nav_bar.clone()],
+        ));
+        let snap_with_bars = turn1_with_bars.state().expect("turn1 with bars");
+
+        let mut turn2_bars_gone =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn.clone()]));
+        turn2_bars_gone.restore_persisted(snap_with_bars.seq, Some(snap_with_bars.clone()));
+        let tapped_gone = turn2_bars_gone
+            .tap(&Target::Ref {
+                r#ref: "e1".to_string(),
+                seq: Some(1),
+            })
+            .expect("system bars disappearing must not trigger stale_ref");
+        assert_eq!(tapped_gone.point, Point { x: 300, y: 560 });
+        assert_eq!(
+            turn2_bars_gone.backend().calls,
+            vec![Call::ReadScreen, Call::Tap(Point { x: 300, y: 560 })]
+        );
+
+        let mut save_btn_changed_val = save_btn.clone();
+        save_btn_changed_val.value = Some("saving".to_string());
+        let mut turn2_val_changed = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![save_btn_changed_val],
+        ));
+        turn2_val_changed.restore_persisted(snap_with_bars.seq, Some(snap_with_bars));
+        let err_val = turn2_val_changed
+            .tap(&Target::Ref {
+                r#ref: "e1".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("target value change must still return StaleRef when leading bar vanishes");
+        assert!(matches!(err_val, InteractError::StaleRef(_)));
+        assert_eq!(turn2_val_changed.backend().calls, vec![Call::ReadScreen]);
+
+        let mut turn1_without_bars =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn.clone()]));
+        let snap_without_bars = turn1_without_bars.state().expect("turn1 without bars");
+
+        let mut turn2_bars_appear = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![status_bar, save_btn, nav_bar],
+        ));
+        turn2_bars_appear.restore_persisted(snap_without_bars.seq, Some(snap_without_bars));
+        let tapped_appear = turn2_bars_appear
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect("system bars appearing must not trigger stale_ref");
+        assert_eq!(tapped_appear.point, Point { x: 300, y: 560 });
+        assert_eq!(
+            turn2_bars_appear.backend().calls,
+            vec![Call::ReadScreen, Call::Tap(Point { x: 300, y: 560 })]
+        );
+    }
+
+    #[test]
+    fn rejects_real_button_movement_or_intruder_even_when_system_bars_flicker() {
+        let nav_bar = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        let save_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "android.widget.Button",
+            [100, 500, 400, 120],
+        );
+
+        let mut turn1 =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn, nav_bar]));
+        let saved_snap = turn1.state().expect("turn1 state");
+
+        let moved_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "android.widget.Button",
+            [100, 700, 400, 120],
+        );
+        let mut turn2_moved =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![moved_btn]));
+        turn2_moved.restore_persisted(saved_snap.seq, Some(saved_snap.clone()));
+        let err_moved = turn2_moved
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("moved real button must still trigger StaleRef");
+        assert!(matches!(err_moved, InteractError::StaleRef(_)));
+        assert_eq!(turn2_moved.backend().calls, vec![Call::ReadScreen]);
+
+        let intruder_btn = sample_el(
+            "Delete",
+            None,
+            Some("com.example.app:id/delete"),
+            "android.widget.Button",
+            [100, 500, 400, 120],
+        );
+        let mut turn2_intruder =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![intruder_btn]));
+        turn2_intruder.restore_persisted(saved_snap.seq, Some(saved_snap));
+        let err_intruder = turn2_intruder
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("intruder element must still trigger StaleRef");
+        assert!(matches!(err_intruder, InteractError::StaleRef(_)));
+        assert_eq!(turn2_intruder.backend().calls, vec![Call::ReadScreen]);
+    }
+
+    #[test]
+    fn rejects_stale_ref_when_targeting_navigation_bar_directly_or_when_labeled() {
+        let nav_bar = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        let save_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "android.widget.Button",
+            [100, 500, 400, 120],
+        );
+
+        let mut turn1_direct = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![save_btn.clone(), nav_bar],
+        ));
+        let snap_direct = turn1_direct.state().expect("turn1 direct");
+
+        let mut turn2_direct_gone =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn.clone()]));
+        turn2_direct_gone.restore_persisted(snap_direct.seq, Some(snap_direct));
+        let err_direct = turn2_direct_gone
+            .tap(&Target::Ref {
+                r#ref: "e1".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("targeting navigationBarBackground directly must return StaleRef when it disappears");
+        assert!(matches!(err_direct, InteractError::StaleRef(_)));
+        assert_eq!(turn2_direct_gone.backend().calls, vec![Call::ReadScreen]);
+
+        let labeled_text_nav = sample_el(
+            "Back",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        let mut turn1_text = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![save_btn.clone(), labeled_text_nav],
+        ));
+        let snap_text = turn1_text.state().expect("turn1 labeled text");
+
+        let mut turn2_text_gone =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn.clone()]));
+        turn2_text_gone.restore_persisted(snap_text.seq, Some(snap_text));
+        let err_text = turn2_text_gone
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("navigationBarBackground with non-empty text must not be ignored");
+        assert!(matches!(err_text, InteractError::StaleRef(_)));
+        assert_eq!(turn2_text_gone.backend().calls, vec![Call::ReadScreen]);
+
+        let labeled_desc_nav = sample_el(
+            "",
+            Some("Navigation Controls"),
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        let mut turn1_desc = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![save_btn.clone(), labeled_desc_nav],
+        ));
+        let snap_desc = turn1_desc.state().expect("turn1 labeled desc");
+
+        let mut turn2_desc_gone =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn]));
+        turn2_desc_gone.restore_persisted(snap_desc.seq, Some(snap_desc));
+        let err_desc = turn2_desc_gone
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("navigationBarBackground with non-empty desc must not be ignored");
+        assert!(matches!(err_desc, InteractError::StaleRef(_)));
+        assert_eq!(turn2_desc_gone.backend().calls, vec![Call::ReadScreen]);
+    }
+
+    #[test]
+    fn rejects_system_bar_id_on_non_android_platform() {
+        let nav_bar = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        let save_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "XCUIElementTypeButton",
+            [100, 500, 400, 120],
+        );
+
+        let mut turn1 = InteractEngine::new(MockBackend::new(
+            Platform::Ios,
+            vec![save_btn.clone(), nav_bar],
+        ));
+        let saved_snap = turn1.state().expect("turn1 ios state");
+
+        let mut turn2 = InteractEngine::new(MockBackend::new(Platform::Ios, vec![save_btn]));
+        turn2.restore_persisted(saved_snap.seq, Some(saved_snap));
+        let err = turn2
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("iOS node with Android system bar ID must not be ignored");
+        assert!(matches!(err, InteractError::StaleRef(_)));
+        assert_eq!(turn2.backend().calls, vec![Call::ReadScreen]);
+    }
+
+    #[test]
+    fn rejects_non_view_or_stateful_system_bar_nodes() {
+        let save_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "android.widget.Button",
+            [100, 500, 400, 120],
+        );
+
+        let mut checked_node = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        checked_node.checked = Some(true);
+
+        let mut selected_node = sample_el(
+            "",
+            None,
+            Some("android:id/statusBarBackground"),
+            "android.view.View",
+            [0, 0, 1080, 84],
+        );
+        selected_node.selected = Some(true);
+
+        let mut focused_node = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        focused_node.focused = Some(true);
+
+        let mut valued_node = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        valued_node.value = Some("50%".to_string());
+
+        let mut ranged_node = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+        ranged_node.range = Some(NodeRange {
+            current: 1.0,
+            min: 0.0,
+            max: 10.0,
+        });
+
+        let button_node = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.widget.Button",
+            [0, 2274, 1080, 126],
+        );
+
+        for (label, candidate) in [
+            ("non-View button class", button_node),
+            ("checked node", checked_node),
+            ("selected node", selected_node),
+            ("focused node", focused_node),
+            ("non-empty value", valued_node),
+            ("ranged node", ranged_node),
+        ] {
+            let mut turn1 = InteractEngine::new(MockBackend::new(
+                Platform::Android,
+                vec![save_btn.clone(), candidate],
+            ));
+            let saved_snap = turn1.state().expect("turn1 state");
+
+            let mut turn2 =
+                InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn.clone()]));
+            turn2.restore_persisted(saved_snap.seq, Some(saved_snap));
+            let Err(err) = turn2.tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            }) else {
+                panic!("expected StaleRef for {label}");
+            };
+            assert!(
+                matches!(err, InteractError::StaleRef(_)),
+                "expected StaleRef for {label}, got {err:?}"
+            );
+            assert_eq!(turn2.backend().calls, vec![Call::ReadScreen]);
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_system_bar_node_over_saved_target() {
+        let save_btn = sample_el(
+            "Save",
+            None,
+            Some("com.example.app:id/save"),
+            "android.widget.Button",
+            [100, 500, 400, 120],
+        );
+        let overlapping_nav = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 550, 1080, 126],
+        );
+
+        let mut turn1 =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![save_btn.clone()]));
+        let saved_snap = turn1.state().expect("turn1 state");
+
+        let mut turn2 = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![save_btn, overlapping_nav],
+        ));
+        turn2.restore_persisted(saved_snap.seq, Some(saved_snap));
+        let err = turn2
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("system bar node overlapping saved target must trigger StaleRef");
+        assert!(matches!(err, InteractError::StaleRef(_)));
+        assert_eq!(turn2.backend().calls, vec![Call::ReadScreen]);
     }
 }

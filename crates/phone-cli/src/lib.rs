@@ -46,9 +46,9 @@ use serde_json::json;
 
 use crate::cli::{
     parse_args, usage_for, AndroidAction, Command, DaemonAction, DevicesAction, GlobalOptions,
-    McpAction, OutputFormat, TargetPlatform, VERSION,
+    LeaseAction, McpAction, OutputFormat, TargetPlatform, VERSION,
 };
-use crate::output::{emit_error, emit_output, CliError, CommandOutput};
+use crate::output::{args_request_json, emit_error, emit_output, CliError, CommandOutput};
 use crate::usbmux_embedded::EmbeddedUsbmuxScope;
 
 /// Entry point wired to `std::env::args()`.
@@ -81,25 +81,7 @@ pub fn run_with_args(args: &[String]) -> u8 {
 }
 
 fn has_json_hint(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--" {
-            break;
-        }
-        if arg == "--json" || arg.eq_ignore_ascii_case("--format=json") {
-            return true;
-        }
-        if arg == "--format"
-            && args
-                .get(i + 1)
-                .is_some_and(|v| v.eq_ignore_ascii_case("json"))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    args_request_json(args)
 }
 
 /// Executes a parsed [`Command`] with [`GlobalOptions`] and returns its [`CommandOutput`].
@@ -123,31 +105,39 @@ pub fn dispatch_command(
     let targets_macos = global.platform == Some(TargetPlatform::MacOs)
         || (global.platform.is_none()
             && backend::device_resolves_to_macos(global.device.as_deref()));
+    let command_skips_usbmux = match command {
+        Command::Lease(
+            LeaseAction::Claim { device: None, .. }
+            | LeaseAction::Release {
+                device: None,
+                force: true,
+                ..
+            },
+        ) => global.device.is_some(),
+        Command::Help(_)
+        | Command::Version
+        | Command::Devices(
+            DevicesAction::PairRemote { usb: false, .. } | DevicesAction::UnpairRemote { .. },
+        )
+        | Command::Skill(_)
+        | Command::Vision(_)
+        | Command::Android(_)
+        | Command::Watch(_)
+        | Command::Lease(_)
+        | Command::Daemon(
+            DaemonAction::Start {
+                foreground: false, ..
+            }
+            | DaemonAction::Stop
+            | DaemonAction::Status,
+        ) => true,
+        _ => false,
+    };
     let needs_local_usbmux = !global.cloud
         && !targets_macos
         && global.ios_host.is_none()
         && !matches!(backend::resolve_effective_ios_host(global), Ok(Some(_)))
-        && !matches!(
-            command,
-            Command::Help(_)
-                | Command::Version
-                | Command::Devices(
-                    DevicesAction::PairRemote { usb: false, .. }
-                        | DevicesAction::UnpairRemote { .. }
-                )
-                | Command::Skill(_)
-                | Command::Vision(_)
-                | Command::Android(_)
-                | Command::Watch(_)
-                | Command::Lease(_)
-                | Command::Daemon(
-                    DaemonAction::Start {
-                        foreground: false,
-                        ..
-                    } | DaemonAction::Stop
-                        | DaemonAction::Status
-                )
-        );
+        && !command_skips_usbmux;
     let _usbmux_scope =
         needs_local_usbmux.then(|| EmbeddedUsbmuxScope::maybe_activate(global.embedded_usbmuxd));
 

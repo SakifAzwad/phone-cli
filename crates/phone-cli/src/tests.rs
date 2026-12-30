@@ -65,6 +65,8 @@ fn s(slice: &[&str]) -> Vec<String> {
 
 #[derive(Debug, Default)]
 struct MockBackend {
+    device_size: Option<ScreenSize>,
+    size_reads: usize,
     platform: Option<Platform>,
     reads: usize,
     taps: Vec<Point>,
@@ -138,11 +140,16 @@ impl InteractBackend for MockBackend {
     fn read_screen(&mut self) -> Result<RawScreen, String> {
         self.reads += 1;
         Ok(RawScreen {
-            size: Some(ScreenSize::new(1080, 2400)),
+            size: Some(self.device_size.unwrap_or(ScreenSize::new(1080, 2400))),
             app: Some(self.app_name.clone()),
             elements: self.screen_elements.clone(),
             formatted: None,
         })
+    }
+
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        self.size_reads += 1;
+        self.device_size
     }
 
     fn tap(&mut self, point: Point) -> Result<(), String> {
@@ -636,6 +643,57 @@ fn engine_swipe_scroll_press_and_open_dispatch_correctly() {
     assert_eq!(engine.backend().swipes[0].2, 250);
     assert_eq!(engine.backend().keys, vec!["home", "back"]);
     assert_eq!(engine.backend().opened, vec!["com.android.settings"]);
+}
+
+#[test]
+fn repeated_scrolls_and_swipes_stay_on_the_real_screen() {
+    // A 1080x2400 phone held sideways, and a smaller 720x1600 phone.
+    for size in [ScreenSize::new(2400, 1080), ScreenSize::new(720, 1600)] {
+        let mut engine = InteractEngine::new(MockBackend {
+            device_size: Some(size),
+            ..MockBackend::sample_android()
+        });
+        let _ = execute_engine_snapshot(&mut engine, false).expect("snap");
+        execute_engine_scroll(&mut engine, Direction::Down, 0.6).expect("scroll with snapshot");
+        assert_eq!(engine.backend().size_reads, 0, "a snapshot has the size");
+
+        execute_engine_scroll(&mut engine, Direction::Down, 0.6).expect("scroll without snapshot");
+        execute_engine_swipe(
+            &mut engine,
+            &SwipeSpec::Directed {
+                direction: Direction::Up,
+                duration_ms: 300,
+            },
+        )
+        .expect("swipe without snapshot");
+
+        let swipes = &engine.backend().swipes;
+        assert_eq!(swipes.len(), 3);
+        assert_eq!(swipes[0], swipes[1], "same scroll, same place on {size:?}");
+        for (start, end, _) in swipes {
+            for point in [start, end] {
+                assert!((0..i32::try_from(size.width).unwrap()).contains(&point.x));
+                assert!((0..i32::try_from(size.height).unwrap()).contains(&point.y));
+            }
+        }
+    }
+}
+
+#[test]
+fn coordinate_swipe_does_not_read_the_screen_size() {
+    let mut engine = InteractEngine::new(MockBackend::sample_android());
+    let (start, end) = (Point { x: 10, y: 900 }, Point { x: 10, y: 100 });
+    execute_engine_swipe(
+        &mut engine,
+        &SwipeSpec::Coords {
+            start,
+            end,
+            duration_ms: 300,
+        },
+    )
+    .expect("swipe");
+    assert_eq!(engine.backend().size_reads, 0);
+    assert_eq!(engine.backend().swipes, vec![(start, end, 300)]);
 }
 
 #[test]
@@ -16816,7 +16874,7 @@ mod daemon_and_android_dex_tests {
         }
 
         fn read_screen(&mut self) -> Result<RawScreen, String> {
-            let n = self.screen_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            self.screen_reads.fetch_add(1, Ordering::SeqCst);
             Ok(RawScreen {
                 size: Some(ScreenSize::new(1080, 2400)),
                 app: Some("com.android.settings".to_string()),
@@ -16824,7 +16882,7 @@ mod daemon_and_android_dex_tests {
                     InteractElement {
                         r#ref: None,
                         frame: [40, 120, 400, 100],
-                        text: Some(format!("Network #{n}")),
+                        text: Some("Network".to_string()),
                         desc: None,
                         id: Some("com.android.settings:id/network".to_string()),
                         class: "android.widget.Button".to_string(),
@@ -17359,6 +17417,185 @@ mod daemon_and_android_dex_tests {
         assert_eq!(sym_err.code, "unsafe_path");
     }
 
+    /// Fake phone whose "Pay later" button moves down and is replaced by "Pay now" once `moved` is set.
+    #[cfg(unix)]
+    struct ShiftingWarmPhone {
+        inner: FakeWarmPhone,
+        moved: Arc<AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    impl InteractBackend for ShiftingWarmPhone {
+        fn platform(&self) -> Platform {
+            Platform::Android
+        }
+
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            let button = |label: &str, y: i32| InteractElement {
+                r#ref: None,
+                frame: [40, y, 400, 100],
+                text: Some(label.to_string()),
+                desc: None,
+                id: None,
+                class: "android.widget.Button".to_string(),
+                value: None,
+                range: None,
+                checked: None,
+                selected: None,
+                disabled: None,
+                focused: None,
+            };
+            self.inner.screen_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(RawScreen {
+                size: Some(ScreenSize::new(1080, 2400)),
+                app: Some("com.example.shop".to_string()),
+                elements: if self.moved.load(Ordering::SeqCst) {
+                    vec![button("Pay now", 120), button("Pay later", 320)]
+                } else {
+                    vec![button("Pay later", 120)]
+                },
+                formatted: None,
+            })
+        }
+
+        fn tap(&mut self, point: Point) -> Result<(), String> {
+            self.inner.tap(point)
+        }
+
+        fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
+            self.inner.type_text(text, clear)
+        }
+
+        fn set_value(&mut self, frame: Frame, value: &str) -> Result<(), String> {
+            self.inner.set_value(frame, value)
+        }
+
+        fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
+            self.inner.swipe(start, end, duration_ms)
+        }
+
+        fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
+            self.inner.key(key, key_code)
+        }
+
+        fn back(&mut self) -> Result<(), String> {
+            self.inner.back()
+        }
+
+        fn home(&mut self) -> Result<(), String> {
+            self.inner.home()
+        }
+
+        fn recent(&mut self) -> Result<(), String> {
+            self.inner.recent()
+        }
+
+        fn open_app(&mut self, app: &str, activity: Option<&str>) -> Result<(), String> {
+            self.inner.open_app(app, activity)
+        }
+    }
+
+    #[cfg(unix)]
+    impl WarmDeviceBackend for ShiftingWarmPhone {
+        fn driver_name(&self) -> &'static str {
+            self.inner.driver_name()
+        }
+
+        fn screenshot(&mut self) -> Result<Vec<u8>, CliError> {
+            self.inner.screenshot()
+        }
+    }
+
+    /// Snapshots a [`ShiftingWarmPhone`] through the daemon, optionally moves its button, then runs
+    /// `tap_args` as a separate CLI command. Returns the tap result and the actions the phone got.
+    #[cfg(unix)]
+    fn tap_through_daemon_after_snapshot(
+        move_button: bool,
+        tap_args: &[&str],
+    ) -> (Result<crate::output::CommandOutput, CliError>, Vec<String>) {
+        let _env_guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let _restore = EnvRestore(vec![
+            (DAEMON_ENV, std::env::var_os(DAEMON_ENV)),
+            (LEASES_FILE_ENV, std::env::var_os(LEASES_FILE_ENV)),
+        ]);
+        std::env::remove_var(DAEMON_ENV);
+        std::env::set_var(LEASES_FILE_ENV, dir.path().join("leases.json"));
+
+        let sock_path = dir.path().join("run").join("shift.sock");
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let moved = Arc::new(AtomicBool::new(false));
+        let (actions_c, moved_c) = (Arc::clone(&actions), Arc::clone(&moved));
+        let handle = spawn_in_process_daemon(DaemonServerConfig {
+            socket_path: sock_path.clone(),
+            idle_secs: 60,
+            sessions_dir: dir.path().join("sessions"),
+            opener: Some(Arc::new(move |_global: &GlobalOptions| {
+                Ok(OpenedWarmTarget {
+                    device_id: "emulator-5554".to_string(),
+                    platform: TargetPlatform::Android,
+                    endpoint_key: None,
+                    backend: BoxedWarmBackend::new(ShiftingWarmPhone {
+                        inner: FakeWarmPhone {
+                            actions: Arc::clone(&actions_c),
+                            screen_reads: Arc::new(AtomicUsize::new(0)),
+                        },
+                        moved: Arc::clone(&moved_c),
+                    }),
+                })
+            })),
+            resolver: Some(Arc::new(|_global: &GlobalOptions| {
+                Ok((TargetPlatform::Android, "emulator-5554".to_string(), None))
+            })),
+        })
+        .expect("start warm daemon");
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let run_cli = |args: &[&str]| {
+            let mut full: Vec<String> = vec!["--daemon-sock".into(), sock_str.clone()];
+            full.extend(args.iter().map(|a| (*a).to_string()));
+            let parsed = parse_args(&full).expect("parse args");
+            dispatch_command(&parsed.global, &parsed.command)
+        };
+
+        run_cli(&["snapshot"]).expect("snapshot");
+        moved.store(move_button, Ordering::SeqCst);
+        let result = run_cli(tap_args);
+        run_cli(&["daemon", "stop"]).expect("daemon stop");
+        handle.wait_for_exit().expect("daemon exited cleanly");
+        let recorded = actions.lock().expect("actions lock").clone();
+        (result, recorded)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_refuses_ref_from_earlier_command_when_screen_changed() {
+        let (result, actions) = tap_through_daemon_after_snapshot(true, &["tap", "e0"]);
+        assert_eq!(actions, Vec::<String>::new(), "nothing may be tapped");
+        let err = result.expect_err("stale ref expected");
+        assert_eq!(err.code, "stale_ref");
+        assert!(err.screen.is_some(), "stale_ref must carry fresh screen");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_selector_tap_uses_live_screen_not_earlier_command() {
+        let (result, actions) =
+            tap_through_daemon_after_snapshot(true, &["tap", "--text", "Pay later"]);
+        result.expect("tap by text");
+        assert_eq!(actions, vec!["tap:240,370".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_taps_ref_from_earlier_command_when_screen_is_unchanged() {
+        let (result, actions) = tap_through_daemon_after_snapshot(false, &["tap", "e0"]);
+        result.expect("tap by ref");
+        assert_eq!(actions, vec!["tap:240,170".to_string()]);
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -17419,9 +17656,9 @@ mod daemon_and_android_dex_tests {
         // 1. Snapshot over already-running daemon socket (without even needing --daemon).
         let snap1 = run_cli(&["snapshot", "--json"]).expect("snapshot 1");
         assert_eq!(snap1.json["seq"], 1);
-        assert!(snap1.text.contains("Network #1"));
+        assert!(snap1.text.contains("Network"));
 
-        // 2. Tap e0 uses warm cached snapshot seq=1 without re-opening the device!
+        // 2. Tap e0 rechecks the snapshot against the live screen without re-opening the device!
         let tap_out = run_cli(&["tap", "e0", "--json"]).expect("tap e0");
         assert_eq!(tap_out.json["action"], "tap");
         assert_eq!(tap_out.json["x"], 240);
@@ -18415,7 +18652,7 @@ mod daemon_and_android_dex_tests {
             },
         )
         .expect("initial snapshot with single device succeeds");
-        assert!(first.text.contains("Network #"));
+        assert!(first.text.contains("Network"));
 
         // Second device connects: explicit --session without --device must hit ambiguity check.
         ambiguous.store(true, Ordering::SeqCst);
@@ -18443,7 +18680,7 @@ mod daemon_and_android_dex_tests {
             },
         )
         .expect("pinned device succeeds");
-        assert!(pinned.text.contains("Network #"));
+        assert!(pinned.text.contains("Network"));
 
         handle.stop_and_join().expect("stop daemon");
     }
@@ -21098,6 +21335,51 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
         "resolver timeout must not block for full discovery sleep"
     );
     slow_handle.stop_and_join().expect("stop slow daemon");
+}
+
+#[test]
+fn explicit_device_accepts_detected_phone_only_over_direct_adb() {
+    use crate::backend::{explicit_android_target, ResolvedLocalTarget};
+    use lusor_drivers::adb::{AdbConnection, AdbDevice, AdbDeviceState};
+
+    let phone = |state: AdbDeviceState| AdbDevice {
+        serial: "USB-1".to_string(),
+        state,
+        connection: AdbConnection::Usb,
+        model: None,
+        product: None,
+        device: None,
+        transport_id: None,
+        form_factor: None,
+        device_os: None,
+    };
+    let opened = |state: AdbDeviceState, direct: bool| match explicit_android_target(
+        &phone(state),
+        direct,
+    ) {
+        Ok(ResolvedLocalTarget::Android { serial, direct_adb }) => {
+            assert_eq!(serial, "USB-1");
+            Ok(direct_adb)
+        }
+        Ok(_) => panic!("expected an Android target"),
+        Err(err) => Err(err.code),
+    };
+
+    let detected = || AdbDeviceState::Other("detected".to_string());
+    assert_eq!(opened(detected(), true), Ok(true));
+    assert_eq!(opened(AdbDeviceState::Device, false), Ok(false));
+    assert_eq!(
+        opened(detected(), false),
+        Err("device_unavailable".to_string())
+    );
+    assert_eq!(
+        opened(AdbDeviceState::Unauthorized, true),
+        Err("device_unavailable".to_string())
+    );
+    assert_eq!(
+        opened(AdbDeviceState::Offline, false),
+        Err("device_unavailable".to_string())
+    );
 }
 
 #[test]
@@ -24144,4 +24426,335 @@ fn endpoint_identity_key_and_env_resolution_handle_ios_host() {
     assert!(crate::backend::resolve_effective_ios_host(&cloud_global)
         .expect("cloud ignores env")
         .is_none());
+}
+
+#[test]
+fn parses_claim_and_release_cli_arguments_and_help() {
+    let claim = parse_args(&s(&[
+        "claim",
+        "emulator-5554",
+        "--ttl",
+        "60",
+        "--holder",
+        "agent-a",
+        "--pid",
+        "4242",
+        "--wait-secs",
+        "5",
+        "--force",
+    ]))
+    .expect("phone claim");
+    assert_eq!(claim.global.wait_secs, Some(5));
+    assert_eq!(
+        claim.command,
+        Command::Lease(LeaseAction::Claim {
+            device: Some("emulator-5554".to_string()),
+            ttl_secs: 60,
+            holder: Some("agent-a".to_string()),
+            pid: Some(4242),
+            force: true,
+        })
+    );
+
+    let claim_default = parse_args(&s(&["claim", "-d", "emulator-5554", "--ttl-secs=90"]))
+        .expect("phone claim with -d and --ttl-secs");
+    assert_eq!(
+        claim_default.global.device.as_deref(),
+        Some("emulator-5554")
+    );
+    assert_eq!(
+        claim_default.command,
+        Command::Lease(LeaseAction::Claim {
+            device: None,
+            ttl_secs: 90,
+            holder: None,
+            pid: None,
+            force: false,
+        })
+    );
+
+    let rel_tok = parse_args(&s(&["release", "emulator-5554", "--token", "lease_abc"]))
+        .expect("phone release --token");
+    assert_eq!(
+        rel_tok.command,
+        Command::Lease(LeaseAction::Release {
+            device: Some("emulator-5554".to_string()),
+            token: Some("lease_abc".to_string()),
+            force: false,
+        })
+    );
+
+    let rel_global = parse_args(&s(&["--lease", "lease_xyz", "release", "emulator-5554"]))
+        .expect("phone release --lease fallback");
+    assert_eq!(rel_global.global.lease.as_deref(), Some("lease_xyz"));
+    assert_eq!(
+        rel_global.command,
+        Command::Lease(LeaseAction::Release {
+            device: Some("emulator-5554".to_string()),
+            token: None,
+            force: false,
+        })
+    );
+
+    let rel_force =
+        parse_args(&s(&["release", "emulator-5554", "--force"])).expect("phone release --force");
+    assert_eq!(
+        rel_force.command,
+        Command::Lease(LeaseAction::Release {
+            device: Some("emulator-5554".to_string()),
+            token: None,
+            force: true,
+        })
+    );
+
+    assert!(usage_for(None).contains("claim [device]"));
+    assert!(usage_for(None).contains("release [device]"));
+    assert!(usage_for(Some("claim")).contains("--force"));
+    assert!(usage_for(Some("claim")).contains("--ttl"));
+    assert!(usage_for(Some("release")).contains("--token"));
+    assert!(usage_for(Some("release")).contains("--lease"));
+
+    let setup_prompt = BUILTIN_SIBLING_DOCS
+        .iter()
+        .find(|(name, _)| *name == "setup-prompt.md")
+        .expect("setup-prompt.md embedded")
+        .1;
+    assert!(setup_prompt.contains("Copy setup prompt"));
+    assert!(setup_prompt.contains("AGENTS.md"));
+    assert!(setup_prompt.contains("phone claim"));
+    assert!(setup_prompt.contains("phone release"));
+    assert!(!setup_prompt.contains('—'));
+    assert!(!setup_prompt.contains('–'));
+    assert!(!setup_prompt.to_ascii_lowercase().contains("usb only"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn claim_wait_timeout_force_and_shared_lease_store_behavior() {
+    use crate::lease::{
+        claim_lease_at, lease_status_at, release_lease_at, run_lease, LeaseAcquireRequest,
+        LeaseReleaseRequest, LEASES_FILE_ENV,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store_path = tmp.path().join("leases.json");
+
+    let rec1 = claim_lease_at(
+        &store_path,
+        &LeaseAcquireRequest {
+            device: "dev-claim".to_string(),
+            ttl_secs: 60,
+            holder: Some("agent-a".to_string()),
+            owner_pid: None,
+            wait_secs: 0,
+        },
+        false,
+    )
+    .expect("initial claim");
+    assert_eq!(rec1.fencing_token, 1);
+
+    let conflict = claim_lease_at(
+        &store_path,
+        &LeaseAcquireRequest {
+            device: "dev-claim".to_string(),
+            ttl_secs: 60,
+            holder: Some("agent-b".to_string()),
+            owner_pid: None,
+            wait_secs: 0,
+        },
+        false,
+    )
+    .expect_err("second claim without force conflicts");
+    assert_eq!(conflict.code, "device_leased");
+    assert!(conflict.message.contains("agent-a"));
+    assert!(conflict.message.contains("pid "));
+    assert!(conflict.message.contains("remaining"));
+
+    let waited_conflict = claim_lease_at(
+        &store_path,
+        &LeaseAcquireRequest {
+            device: "dev-claim".to_string(),
+            ttl_secs: 60,
+            holder: Some("agent-b".to_string()),
+            owner_pid: None,
+            wait_secs: 1,
+        },
+        false,
+    )
+    .expect_err("wait timeout returns device_leased");
+    assert_eq!(waited_conflict.code, "device_leased");
+    assert!(waited_conflict.message.contains("agent-a"));
+    assert!(waited_conflict.message.contains("pid "));
+    assert!(waited_conflict.message.contains("remaining"));
+
+    let status = lease_status_at(&store_path, Some("dev-claim")).expect("shared store status");
+    assert_eq!(status.leases.len(), 1);
+    assert_eq!(status.leases[0].fencing_token, 1);
+
+    let forced = claim_lease_at(
+        &store_path,
+        &LeaseAcquireRequest {
+            device: "dev-claim".to_string(),
+            ttl_secs: 90,
+            holder: Some("agent-force".to_string()),
+            owner_pid: Some(std::process::id()),
+            wait_secs: 0,
+        },
+        true,
+    )
+    .expect("force claim replaces existing lease");
+    assert_eq!(forced.fencing_token, 2);
+    assert_ne!(forced.token, rec1.token);
+
+    let released = release_lease_at(
+        &store_path,
+        &LeaseReleaseRequest {
+            device: Some("dev-claim".to_string()),
+            token: Some(forced.token),
+            force: false,
+        },
+    )
+    .expect("release forced claim");
+    assert_eq!(released.fencing_token, 2);
+
+    let _guard = ScopedEnvVar::set(LEASES_FILE_ENV, store_path.to_str().expect("utf8 path"));
+    let md_global = GlobalOptions {
+        format: OutputFormat::Markdown,
+        format_explicit: true,
+        ..GlobalOptions::default()
+    };
+    let md_claim = run_lease(
+        &md_global,
+        &LeaseAction::Claim {
+            device: Some("dev-md".to_string()),
+            ttl_secs: 30,
+            holder: Some("agent-md".to_string()),
+            pid: None,
+            force: false,
+        },
+    )
+    .expect("markdown claim");
+    assert!(md_claim.text.contains("### Lease claimed"));
+    let tok = md_claim.json["token"].as_str().expect("token").to_string();
+
+    let conflict_tokens = run_lease(
+        &GlobalOptions {
+            lease: Some("lease_other".to_string()),
+            ..GlobalOptions::default()
+        },
+        &LeaseAction::Release {
+            device: Some("dev-md".to_string()),
+            token: Some(tok.clone()),
+            force: false,
+        },
+    )
+    .expect_err("conflicting --token and --lease rejected");
+    assert_eq!(conflict_tokens.code, "bad_request");
+
+    let force_missing_device = run_lease(
+        &GlobalOptions::default(),
+        &LeaseAction::Release {
+            device: None,
+            token: None,
+            force: true,
+        },
+    )
+    .expect_err("--force release without explicit device must fail");
+    assert_eq!(force_missing_device.code, "bad_request");
+    assert!(force_missing_device.message.contains("--device"));
+
+    let md_release = run_lease(
+        &GlobalOptions {
+            lease: Some(tok),
+            format: OutputFormat::Markdown,
+            format_explicit: true,
+            ..GlobalOptions::default()
+        },
+        &LeaseAction::Release {
+            device: Some("dev-md".to_string()),
+            token: None,
+            force: false,
+        },
+    )
+    .expect("markdown release via global --lease");
+    assert!(md_release.text.contains("### Lease released"));
+    assert_eq!(md_release.json["released"], json!(true));
+}
+
+#[test]
+fn interactive_notice_predicate_blocks_non_tty_ci_json_mcp_and_env_overrides() {
+    use crate::output::{
+        args_request_json, args_request_mcp, should_emit_interactive_notice_with,
+        InteractiveNoticeContext,
+    };
+
+    let tty = InteractiveNoticeContext {
+        stdout_is_terminal: true,
+        stderr_is_terminal: true,
+        json_mode: false,
+        mcp_mode: false,
+    };
+    assert!(should_emit_interactive_notice_with(tty, |_| None));
+
+    assert!(!should_emit_interactive_notice_with(
+        InteractiveNoticeContext {
+            stdout_is_terminal: false,
+            ..tty
+        },
+        |_| None
+    ));
+    assert!(!should_emit_interactive_notice_with(
+        InteractiveNoticeContext {
+            stderr_is_terminal: false,
+            ..tty
+        },
+        |_| None
+    ));
+    assert!(!should_emit_interactive_notice_with(
+        InteractiveNoticeContext {
+            json_mode: true,
+            ..tty
+        },
+        |_| None
+    ));
+    assert!(!should_emit_interactive_notice_with(
+        InteractiveNoticeContext {
+            mcp_mode: true,
+            ..tty
+        },
+        |_| None
+    ));
+
+    for env_key in ["CI", "NO_UPDATE_NOTIFIER", "PHONE_CLI_NO_UPDATE_NOTIFIER"] {
+        assert!(
+            !should_emit_interactive_notice_with(tty, |k| (k == env_key).then(|| "1".to_string())),
+            "{env_key}=1 must silence notices"
+        );
+        assert!(
+            !should_emit_interactive_notice_with(tty, |k| {
+                (k == env_key).then(|| "true".to_string())
+            }),
+            "{env_key}=true must silence notices"
+        );
+        assert!(
+            should_emit_interactive_notice_with(tty, |k| (k == env_key).then(|| "0".to_string())),
+            "{env_key}=0 should not silence notices"
+        );
+        assert!(
+            should_emit_interactive_notice_with(tty, |k| {
+                (k == env_key).then(|| "false".to_string())
+            }),
+            "{env_key}=false should not silence notices"
+        );
+    }
+
+    assert!(args_request_json(&s(&["devices", "--json"])));
+    assert!(args_request_json(&s(&["devices", "--format", "json"])));
+    assert!(args_request_json(&s(&["devices", "--format=JSON"])));
+    assert!(!args_request_json(&s(&["type", "--", "--json"])));
+
+    assert!(args_request_mcp(&s(&["mcp"])));
+    assert!(args_request_mcp(&s(&["-d", "dev1", "mcp", "--http"])));
+    assert!(!args_request_mcp(&s(&["tap", "--text", "mcp"])));
+    assert!(!args_request_mcp(&s(&["type", "--", "mcp"])));
 }

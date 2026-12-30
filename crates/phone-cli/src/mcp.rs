@@ -35,7 +35,7 @@ use crate::cli::{
 use crate::dispatch_command;
 use crate::lease::validate_wait_secs;
 use crate::live::{constant_time_eq, generate_csrf_token};
-use crate::output::{write_stderr_line, write_stdout_line, CliError, CommandOutput, EXIT_OK};
+use crate::output::{emit_interactive_notice, write_stdout_line, CliError, CommandOutput, EXIT_OK};
 use crate::session::validate_session_key;
 use crate::vision::sha256_bytes_hex;
 
@@ -1993,10 +1993,14 @@ pub fn run_mcp_http(
             Some(var) => format!(" (Bearer auth via ${var})"),
             None => String::new(),
         };
-        write_stderr_line(&format!(
-            "phone mcp Streamable HTTP server listening at {}{auth_note} (loopback only). Press Ctrl-C to stop.",
-            info.url
-        ));
+        emit_interactive_notice(
+            &format!(
+                "phone mcp Streamable HTTP server listening at {}{auth_note} (loopback only). Press Ctrl-C to stop.",
+                info.url
+            ),
+            false,
+            true,
+        );
     }
 
     server.serve();

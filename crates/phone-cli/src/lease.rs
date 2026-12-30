@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::backend::resolve_local_device_id;
+use crate::backend::{resolve_auto_local_device_id, resolve_local_device_id};
 use crate::cli::{GlobalOptions, LeaseAction, OutputFormat};
 use crate::device_aliases::{canonical_device_key, load_default_device_registry_best_effort};
 use crate::live::{constant_time_eq, generate_csrf_token};
@@ -504,9 +504,8 @@ fn format_holder_summary(rec: &LeaseRecord, remaining_ms: u64) -> String {
     if let Some(holder) = &rec.holder {
         parts.push(format!("holder \"{holder}\""));
     }
-    if let Some(pid) = rec.owner_pid {
-        parts.push(format!("pid {pid}"));
-    }
+    let pid = rec.owner_pid.unwrap_or(rec.acquired_by_pid);
+    parts.push(format!("pid {pid}"));
     parts.push(format!("fencing #{}", rec.fencing_token));
     parts.push(format!("{rem_secs}s remaining"));
     parts.join(", ")
@@ -527,6 +526,37 @@ fn generate_lease_token() -> Result<String, CliError> {
 /// Returns [`CliError`] on invalid arguments, lease conflict (`device_leased` / `lease_timeout`),
 /// symlink violation, or filesystem error.
 pub fn acquire_lease_at(path: &Path, req: &LeaseAcquireRequest) -> Result<LeaseRecord, CliError> {
+    acquire_lease_inner(path, req, false, "lease_timeout", false)
+}
+
+/// Claims an exclusive local single-driver lease for `req.device` in the lease store at `path`
+/// (`phone claim`), backed by the exact same `~/.phone-cli/leases.json` store and OS advisory lock
+/// as [`acquire_lease_at`].
+///
+/// When `force` is `true`, atomically replaces any existing lease on the target device with a
+/// fresh 256-bit token and strictly monotonic fencing token. When `force` is `false` and another
+/// live holder owns the device (immediately or after `req.wait_secs` expires), returns
+/// `device_leased` naming the current holder, PID, fencing token, and remaining TTL.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on invalid arguments, lease conflict (`device_leased`), symlink violation,
+/// or filesystem error.
+pub fn claim_lease_at(
+    path: &Path,
+    req: &LeaseAcquireRequest,
+    force: bool,
+) -> Result<LeaseRecord, CliError> {
+    acquire_lease_inner(path, req, force, "device_leased", true)
+}
+
+fn acquire_lease_inner(
+    path: &Path,
+    req: &LeaseAcquireRequest,
+    force: bool,
+    timeout_code: &'static str,
+    claim_verb: bool,
+) -> Result<LeaseRecord, CliError> {
     let device = validate_lease_device(&req.device)?;
     let ttl_secs = validate_ttl_secs(req.ttl_secs)?;
     let wait_secs = validate_wait_secs(req.wait_secs)?;
@@ -552,9 +582,12 @@ pub fn acquire_lease_at(path: &Path, req: &LeaseAcquireRequest) -> Result<LeaseR
             let now_mono = now_monotonic_ms();
             let boot_id = current_boot_id();
             let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
-            if let Some(existing) = store.leases.get(&device_key) {
-                let remaining_ms = existing.remaining_ms(now_wall, now_mono, boot_id.as_deref());
-                return Ok((Err((existing.clone(), remaining_ms)), reaped > 0));
+            if !force {
+                if let Some(existing) = store.leases.get(&device_key) {
+                    let remaining_ms =
+                        existing.remaining_ms(now_wall, now_mono, boot_id.as_deref());
+                    return Ok((Err((existing.clone(), remaining_ms)), reaped > 0));
+                }
             }
 
             let token = generate_lease_token()?;
@@ -585,25 +618,32 @@ pub fn acquire_lease_at(path: &Path, req: &LeaseAcquireRequest) -> Result<LeaseR
             Err((existing, remaining_ms)) => {
                 let summary = format_holder_summary(&existing, remaining_ms);
                 if wait_secs == 0 {
+                    let hint = if claim_verb {
+                        "pass --wait-secs <N> to wait for release/expiry, --force to replace the lease, or inspect with `phone lease status`"
+                    } else {
+                        "pass --wait-secs <N> to wait for release/expiry, or inspect with `phone lease status`"
+                    };
                     return Err(CliError::runtime(
                         "device_leased",
                         format!("device \"{device}\" is currently leased ({summary})"),
                     )
-                    .with_hint(
-                        "pass --wait-secs <N> to wait for release/expiry, or inspect with `phone lease status`",
-                    ));
+                    .with_hint(hint));
                 }
                 let now_inst = Instant::now();
                 if now_inst >= wait_deadline {
+                    let action_verb = if claim_verb { "claim" } else { "lease" };
+                    let hint = if claim_verb {
+                        "wait longer with --wait-secs, pass --force to take over, or check the current holder via `phone lease status`"
+                    } else {
+                        "wait longer with --wait-secs, or check the current holder via `phone lease status`"
+                    };
                     return Err(CliError::runtime(
-                        "lease_timeout",
+                        timeout_code,
                         format!(
-                            "timed out after {wait_secs}s waiting to lease device \"{device}\" ({summary})"
+                            "timed out after {wait_secs}s waiting to {action_verb} device \"{device}\" ({summary})"
                         ),
                     )
-                    .with_hint(
-                        "wait longer with --wait-secs, or check the current holder via `phone lease status`",
-                    ));
+                    .with_hint(hint));
                 }
                 let sleep_for =
                     WAIT_POLL_INTERVAL.min(wait_deadline.saturating_duration_since(now_inst));
@@ -1231,7 +1271,24 @@ fn default_owner_pid_from_env() -> Result<Option<u32>, CliError> {
     Ok(Some(pid))
 }
 
-/// Executes `phone lease <acquire|renew|release|status>`.
+fn merge_lease_token(
+    explicit_token: Option<&str>,
+    global_lease: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    let tok = explicit_token.map(str::trim).filter(|s| !s.is_empty());
+    let glob = global_lease.map(str::trim).filter(|s| !s.is_empty());
+    match (tok, glob) {
+        (Some(a), Some(b)) if a != b => Err(CliError::bad_request(
+            "bad_request",
+            "conflicting lease tokens: --token and --lease differ; pass only one",
+        )),
+        (Some(a), _) => Ok(Some(a.to_string())),
+        (None, Some(b)) => Ok(Some(b.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Executes `phone claim`, `phone release`, and `phone lease <acquire|renew|release|status>`.
 ///
 /// # Errors
 ///
@@ -1244,6 +1301,60 @@ pub fn run_lease(global: &GlobalOptions, action: &LeaseAction) -> Result<Command
     let boot_id = current_boot_id();
 
     match action {
+        LeaseAction::Claim {
+            device,
+            ttl_secs,
+            holder,
+            pid,
+            force,
+        } => {
+            if global.lease.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "cannot pass --lease to `phone claim`; use `phone lease renew --lease <token>` to extend an active lease",
+                ));
+            }
+            let target_device = match resolve_cli_lease_device(global, device.as_deref(), false)? {
+                Some(dev) => dev,
+                None if !global.cloud => resolve_auto_local_device_id(global).map_err(|err| {
+                    CliError::bad_request(
+                        "bad_request",
+                        format!(
+                            "phone claim requires a device (pass <device>, --device <id-or-name>, or connect a single ready local device): {}",
+                            err.message
+                        ),
+                    )
+                })?,
+                None => {
+                    return Err(CliError::bad_request(
+                        "bad_request",
+                        "phone claim requires a device (pass <device> or --device <id-or-name>)",
+                    ));
+                }
+            };
+            let owner_pid = match pid {
+                Some(p) => Some(*p),
+                None => default_owner_pid_from_env()?,
+            };
+            let req = LeaseAcquireRequest {
+                device: target_device,
+                ttl_secs: *ttl_secs,
+                holder: holder.clone(),
+                owner_pid,
+                wait_secs: global.wait_secs.unwrap_or(0),
+            };
+            let record = claim_lease_at(&path, &req, *force)?;
+            let mut payload =
+                record.to_owned_json(now_wall_ms(), now_monotonic_ms(), boot_id.as_deref());
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("action".to_string(), json!("claim"));
+                if *force {
+                    obj.insert("forced".to_string(), json!(true));
+                }
+            }
+            let text = format_owned_lease_text("claimed", &record, global.output_format());
+            Ok(CommandOutput::ok(text, payload))
+        }
         LeaseAction::Acquire {
             device,
             ttl_secs,
@@ -1284,16 +1395,13 @@ pub fn run_lease(global: &GlobalOptions, action: &LeaseAction) -> Result<Command
             ttl_secs,
         } => {
             let resolved_device = resolve_cli_lease_device(global, device.as_deref(), false)?;
-            let effective_token = token
-                .as_deref()
-                .or(global.lease.as_deref())
+            let effective_token = merge_lease_token(token.as_deref(), global.lease.as_deref())?
                 .ok_or_else(|| {
                     CliError::bad_request(
                         "bad_request",
                         "phone lease renew requires --lease <token>",
                     )
-                })?
-                .to_string();
+                })?;
             let req = LeaseRenewRequest {
                 device: resolved_device,
                 token: effective_token,
@@ -1314,7 +1422,7 @@ pub fn run_lease(global: &GlobalOptions, action: &LeaseAction) -> Result<Command
             force,
         } => {
             let resolved_device = resolve_cli_lease_device(global, device.as_deref(), false)?;
-            let effective_token = token.clone().or_else(|| global.lease.clone());
+            let effective_token = merge_lease_token(token.as_deref(), global.lease.as_deref())?;
             let req = LeaseReleaseRequest {
                 device: resolved_device,
                 token: effective_token,
@@ -1329,10 +1437,7 @@ pub fn run_lease(global: &GlobalOptions, action: &LeaseAction) -> Result<Command
                 "fencingToken": removed.fencing_token,
                 "forced": *force,
             });
-            let text = format!(
-                "released lease for {} (fencing #{})",
-                removed.device, removed.fencing_token
-            );
+            let text = format_released_lease_text(&removed, global.output_format());
             Ok(CommandOutput::ok(text, payload))
         }
         LeaseAction::Status { device } => {
@@ -1370,6 +1475,20 @@ pub fn run_lease(global: &GlobalOptions, action: &LeaseAction) -> Result<Command
             );
             Ok(CommandOutput::ok(text, payload))
         }
+    }
+}
+
+fn format_released_lease_text(rec: &LeaseRecord, fmt: OutputFormat) -> String {
+    if fmt == OutputFormat::Markdown {
+        format!(
+            "### Lease released\n\n- **Device:** `{}`\n- **Fencing Token:** `{}`",
+            rec.device, rec.fencing_token
+        )
+    } else {
+        format!(
+            "released lease for {} (fencing #{})",
+            rec.device, rec.fencing_token
+        )
     }
 }
 

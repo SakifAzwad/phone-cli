@@ -29,10 +29,11 @@ use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use lusor_drivers::adb::{
     android_permission_prompt_type_error, classify_android_form_factor,
-    is_android_permission_prompt, parse_foreground_activity, parse_foreground_package,
-    parse_pm_path_installed, parse_pm_uninstall_succeeded, validate_open_url,
-    validate_package_name, validate_text, AdbConnection, AdbDevice, AdbDeviceState, DeviceOs,
-    FormFactor, ANDROID_FOREGROUND_COMMAND,
+    is_android_permission_prompt, parse_current_display_size, parse_foreground_activity,
+    parse_foreground_package, parse_pm_path_installed, parse_pm_uninstall_succeeded,
+    validate_open_url, validate_package_name, validate_text, AdbConnection, AdbDevice,
+    AdbDeviceState, DeviceOs, FormFactor, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
+    MAX_INPUT_TEXT_CHARS,
 };
 use lusor_drivers::interact::RawScreen;
 use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
@@ -3279,6 +3280,16 @@ impl DirectAdbSession {
         })
     }
 
+    /// Reads the default display size in its current orientation, falling back to [`Self::wm_size`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError`] on stream failure or when neither reply has a usable size.
+    pub fn current_display_size(&mut self) -> Result<ScreenSize, DirectAdbError> {
+        let out = self.shell(ANDROID_DISPLAY_SIZE_COMMAND)?;
+        parse_current_display_size(&out).map_or_else(|| self.wm_size(), Ok)
+    }
+
     /// Probes Android device form factor and OS variant over shell.
     #[must_use]
     pub fn probe_form_factor(&mut self) -> (FormFactor, DeviceOs) {
@@ -3407,8 +3418,11 @@ impl DirectAdbSession {
     /// Returns [`DirectAdbError`] if text validation or shell fails.
     pub fn text(&mut self, text: &str) -> Result<(), DirectAdbError> {
         validate_text(text).map_err(|err| DirectAdbError::InvalidInput(err.to_string()))?;
-        let escaped = escape_android_input_text(text);
-        let _ = self.shell(&format!("input text {}", single_quote_sh(&escaped)))?;
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(MAX_INPUT_TEXT_CHARS) {
+            let escaped = escape_android_input_text(&piece.iter().collect::<String>());
+            let _ = self.shell(&format!("input text {}", single_quote_sh(&escaped)))?;
+        }
         Ok(())
     }
 
@@ -4501,6 +4515,36 @@ mod tests {
 
         let dest = srv.join().expect("server join");
         assert_eq!(dest, "shell:getprop ro.product.model");
+    }
+
+    #[test]
+    fn direct_adb_types_long_text_in_short_calls() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                Some(Vec::new())
+            });
+        let text = "x".repeat(2 * MAX_INPUT_TEXT_CHARS + 1);
+        session.text(&text).expect("type text");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let calls = calls.lock().expect("calls").clone();
+        let typed: Vec<&str> = calls
+            .iter()
+            .map(|call| {
+                call.strip_prefix("shell:input text '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                    .expect("input text call")
+            })
+            .collect();
+        assert_eq!(typed.concat(), text);
+        assert!(
+            typed.iter().all(|t| t.len() <= MAX_INPUT_TEXT_CHARS),
+            "{typed:?}"
+        );
     }
 
     #[test]

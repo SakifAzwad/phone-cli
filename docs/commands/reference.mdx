@@ -1,18 +1,18 @@
 ---
 title: "Command reference"
-description: "Complete CLI reference for phone-cli v0.7.1 covering global options, all 25 flat commands, output formats, local hybrid vision, leases, warm daemon, selectors, and key names."
+description: "Complete CLI reference for phone-cli covering global options, all 27 flat commands in v0.7.2, output formats, local hybrid vision, device leases, warm daemon, selectors, and key names."
 ---
 
 Every command can be invoked as `phone` or `phone-cli`. Global options are accepted anywhere on the command line, before or after the command name.
 
-## Included in `v0.7.1`
+## Included in `v0.7.2`
 
-`phone-cli` `v0.7.1` on [github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) includes all 25 flat CLI commands, `--format <compact|markdown|json>` (alias `md`), 4 embedded skill files (`SKILL.md`, `onboarding.md`, `install.md`, and `setup-prompt.md`), and 15 MCP tools returned by `tools/list` (16 accepted tool names including the backward-compatible `phone_cdp` alias) over both stdio and loopback Streamable HTTP:
+`phone-cli` `v0.7.2` on [github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) ships all 27 flat CLI commands (including top-level `claim` and `release`), `--format <compact|markdown|json>` (alias `md`), 4 embedded skill files (`SKILL.md`, `onboarding.md`, `install.md`, and `setup-prompt.md`), and 15 MCP tools returned by `tools/list` (16 accepted tool names including the backward-compatible `phone_cdp` alias) over both stdio and loopback Streamable HTTP:
 
 - **Core control, screen reading, and opt-in local hybrid vision.** `devices` (`rename`, `unname`, `wifi`, preserved `simctl` `deviceTypeIdentifier`), `doctor`, `snapshot`/`tree` (`-i`, `--read tree|hybrid`, `--som`, `--som-out`, `--screenshot`, `--base64`), `read` (Markdown output by default), `tap`, `type`, `swipe`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, and `setup vision` (alias `vision <setup|status>`).
 - **Tier 3 native macOS desktop control.** `--platform macos` (aliases `mac` and `desktop`, or `-d macos`) drives local macOS apps through Apple's `AXUIElement`, `CGEvent`, and `/usr/sbin/screencapture` APIs with generational `{ ref, seq }` refs, main-display `--som` overlays, and modifier key chords. Requires macOS Accessibility permission (and Screen Recording permission for screenshots or `--som`), is local-only (rejects `--cloud` and mobile transport flags), and requires Bearer auth over Streamable HTTP MCP.
 - **Serverless zero-daemon transports and macOS WDA.** `--direct-adb` (`PHONE_CLI_DIRECT_ADB=1`) pure-Rust Direct ADB over `nusb` USB and Wireless ADB TLS 1.3 (`STLS`), `android pair` (TLS 1.3 + Ed25519 SPAKE2 Wireless Debugging pairing), `--embedded-usbmuxd` (`PHONE_CLI_EMBEDDED_USBMUXD=1`, automatic on Linux when `/var/run/usbmuxd` is absent), optional resident MIT Android Helper DEX (`PHONE_CLI_ANDROID_DEX`), and `wda` (`setup`, `start`, `stop`, `status`) on macOS.
-- **Persistent warm daemon and multi-agent leases.** `daemon` (`start`, `stop`, `status`, `--daemon`, `--daemon-sock`, `--idle-secs`) and `lease` (`acquire`, `renew`, `release`, `status`, `--lease`, `--wait-secs`).
+- **Persistent warm daemon and multi-agent leases.** `daemon` (`start`, `stop`, `status`, `--daemon`, `--daemon-sock`, `--idle-secs`), top-level `claim` / `release`, and `lease` (`acquire`, `renew`, `release`, `status`, `--lease`, `--wait-secs`).
 - **Browser and WebView inspection.** `phone browser` (keeping `phone cdp` as an alias), `phone browser call <method> [params-json]`, and an iOS 27+ Safari and WebView loopback WebKit Inspector WebSocket bridge (`phone browser ws` with `--protocol <webkit|cdp>` and `--cdp-compat`).
 - **App maps, walking, and Live View.** `phone map <show|route|validate|sanitize|record>`, zero-LLM-key local BFS exploration with `phone walk`, and local loopback browser Live View with `phone live`.
 - **Recording and offline analysis.** `phone record` (timestamped `steps.json`, PNG keyframes, optional `recording.mp4`, `audio.wav`, `--sanitize`, and `replay.sh`) and `phone watch` (pure-Rust scene-change and stall or period 2 to 4 cycle loop detection, optional local `tesseract` OCR, optional local Whisper transcription, and opt-in BYOK vision OCR).
@@ -36,7 +36,7 @@ Every command can be invoked as `phone` or `phone-cli`. Global options are accep
 | `--daemon` | Route eligible local commands through the persistent warm local daemon (env `PHONE_CLI_DAEMON=1`). |
 | `--daemon-sock <path>` | Override the daemon Unix socket path (or Windows TCP state file path; env `PHONE_CLI_DAEMON_SOCK`). |
 | `--session <name>`, `--id <name>` | Override the default per-device session stored in `~/.phone-cli/sessions/`. |
-| `--lease <token>` | Active device lease token returned by `phone lease acquire`. |
+| `--lease <token>` | Active device lease token returned by `phone claim` or `phone lease acquire`. |
 | `--wait-secs <0..3600>` | Wait up to `N` seconds for a leased device to become available before failing. |
 | `--format <compact\|markdown\|json>` | Select output format (`compact`, `markdown`, `md`, or `json`; `phone map show` also accepts `mermaid`). Cannot be combined with `--json` unless `--format json` is passed. |
 | `--json` | Emit structured JSON output on every command instead of compact text. |
@@ -434,6 +434,19 @@ phone watch ./recording --ocr byok --byok-url https://your-endpoint.example/v1 -
 ```
 
 ## Multi-agent concurrency and warm daemon
+
+### `phone claim` and `phone release`
+
+First-class single-driver device lease commands backed by the exact same `~/.phone-cli/leases.json` store (`PHONE_CLI_LEASES_FILE`), OS advisory lock, monotonic fencing tokens, and dead-PID reaping as `phone lease`.
+
+- `phone claim [device] [--ttl-secs <1..86400> | --ttl <1..86400>] [--holder <label>] [--pid <pid>] [--wait-secs <0..3600>] [--force]`: Claim an exclusive lease on the explicit or sole ready local device (default TTL `120s`), returning the lease token in compact, Markdown, or JSON (`--json`). When another live agent holds the device and `--force` is not passed (or `--wait-secs` expires), fails with `device_leased` naming the current holder, PID, fencing token, and remaining TTL.
+- `phone release [device] [--token <token> | --lease <token>] [--force]`: Release an active lease by `--token` or global `--lease`, or force-clear a device lease with an explicit `<device>` and `--force`.
+
+```bash
+phone claim emulator-5554 --ttl 120 --holder agent-a --json
+phone --device emulator-5554 --lease "$LEASE_TOKEN" snapshot -i
+phone release emulator-5554 --token "$LEASE_TOKEN"
+```
 
 ### `phone lease <acquire|renew|release|status>`
 

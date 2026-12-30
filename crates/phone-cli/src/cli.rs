@@ -104,6 +104,8 @@ Commands:
   setup vision [options]               Download & SHA-256-verify opt-in local vision models (alias: vision)
   android pair <host:port> <code>      Pair Wireless Debugging over TLS 1.3 + SPAKE2 (zero adb)
   skill [show|install]                 Print or install the agent SKILL.md
+  claim [device] [options]             Claim an exclusive local device lease (alias for lease acquire)
+  release [device] [options]           Release an active device lease (alias for lease release)
   lease <acquire|renew|release|status> Acquire, renew, release, or inspect per-device TTL leases
   daemon <start|stop|status>           Manage the persistent warm local daemon (Unix socket)
   mcp [--http [addr]] [add]            Run stdio or loopback Streamable HTTP MCP server (or print client config)
@@ -124,7 +126,7 @@ Global Options (accepted anywhere):
   --daemon                             Route local commands over the persistent warm daemon (env PHONE_CLI_DAEMON=1)
   --daemon-sock <path>                 Override daemon Unix socket path (env PHONE_CLI_DAEMON_SOCK)
   --session, --id <name>               Session name (auto-defaults per device)
-  --lease <token>                      Active device lease token returned by `phone lease acquire`
+  --lease <token>                      Active device lease token returned by `phone claim` or `phone lease acquire`
   --wait-secs <0..3600>                Wait up to N seconds for a leased device to become free
   --format <compact|markdown|json>     Output format (alias: md for markdown)
   --json                               Output structured JSON on every command
@@ -1124,9 +1126,22 @@ pub enum McpAction {
     },
 }
 
-/// Sub-action for `phone lease <acquire|renew|release|status>`.
+/// Sub-action for `phone lease <acquire|renew|release|status>` and top-level `phone claim` / `phone release`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseAction {
+    /// Claim an exclusive local single-driver lease for a device (`phone claim`).
+    Claim {
+        /// Optional positional device ID/alias (falls back to global `-d`/`--device` or sole ready local device).
+        device: Option<String>,
+        /// Lease TTL in seconds (`1..=86400`, default `120`).
+        ttl_secs: u64,
+        /// Optional holder label (`--holder`).
+        holder: Option<String>,
+        /// Optional owner PID for dead-PID automatic reaping (`--pid`).
+        pid: Option<u32>,
+        /// Force-replace an existing active lease on the target device (`--force`).
+        force: bool,
+    },
     /// Acquire an exclusive TTL lease for a device.
     Acquire {
         /// Optional positional device ID/alias (falls back to global `-d`/`--device`).
@@ -1748,6 +1763,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "vision" => Command::Vision(parse_vision(tail)?),
         "android" => Command::Android(parse_android(tail)?),
         "skill" => Command::Skill(parse_skill(tail)?),
+        "claim" => Command::Lease(parse_claim(tail)?),
+        "release" => Command::Lease(parse_release(tail)?),
         "lease" => Command::Lease(parse_lease(tail)?),
         "daemon" => Command::Daemon(parse_daemon(tail)?),
         "mcp" => Command::Mcp(parse_mcp(tail)?),
@@ -1795,6 +1812,8 @@ pub fn usage_for(verb: Option<&str>) -> &'static str {
         Some("setup" | "vision") => "Usage: phone setup vision [--model <id>] [--dir <path>] [--status] [--dry-run] [--json]\n       phone vision setup [--model <id>] [--dir <path>] [--dry-run] [--json]\n       phone vision status [--dir <path>] [--json]\n",
         Some("android") => "Usage: phone android pair <host:port> <code> [--json]\n       phone android pair <host:port> --code-env <ENV_VAR> [--json]\n",
         Some("skill") => "Usage: phone skill [show|install] [--agent claude|codex|cursor|gemini|openclaw|hermes|pi] [--scope user|project] [--target|--dir <dir>]\n",
+        Some("claim") => "Usage: phone claim [device] [--device <id-or-name>] [--ttl-secs <1..86400> | --ttl <1..86400>] [--holder <label>] [--pid <pid>] [--wait-secs <0..3600>] [--force] [--format <compact|markdown|json>] [--json]\n",
+        Some("release") => "Usage: phone release [device] [--device <id-or-name>] (--token <token> | --lease <token> | --force) [--format <compact|markdown|json>] [--json]\n",
         Some("lease") => "Usage: phone lease acquire [device] [--device <id-or-name>] [--ttl-secs <1..86400>] [--holder <label>] [--pid <pid>] [--wait-secs <0..3600>] [--json]\n       phone lease renew [device] --lease <token> [--ttl-secs <1..86400>] [--json]\n       phone lease release [device] (--lease <token> | --force) [--json]\n       phone lease status [device] [--device <id-or-name>] [--json]\n",
         Some("daemon") => "Usage: phone daemon start [--daemon-sock <path>] [--idle-secs <0..86400>] [--foreground] [--json]\n       phone daemon stop [--daemon-sock <path>] [--json]\n       phone daemon status [--daemon-sock <path>] [--json]\n",
         Some("mcp" | "add-mcp") => "Usage: phone mcp [--device <id>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--cloud]\n       phone mcp --http [127.0.0.1:<port>] [--bearer-token-env <ENV_VAR>] [--device <id>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--cloud] [--json]\n       phone mcp add [claude|cursor|codex|pi|all] [--http [url]] [--bearer-token-env <ENV_VAR>] [--json]\n       phone mcp --print-config [--client <claude|cursor|codex|pi|all>] [--http [url]] [--bearer-token-env <ENV_VAR>] [--json]\n       (alias: phone add-mcp ...)\n",
@@ -2414,11 +2433,28 @@ fn parse_lease(args: &[String]) -> Result<LeaseAction, CliError> {
     }
 }
 
+fn parse_claim(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_acquire_impl(args, true, "claim")
+}
+
+fn parse_release(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_release_impl(args, "release")
+}
+
 fn parse_lease_acquire(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_acquire_impl(args, false, "lease acquire")
+}
+
+fn parse_lease_acquire_impl(
+    args: &[String],
+    allow_force: bool,
+    label: &str,
+) -> Result<LeaseAction, CliError> {
     let mut device: Option<String> = None;
     let mut ttl_secs: Option<u64> = None;
     let mut holder: Option<String> = None;
     let mut pid: Option<u32> = None;
+    let mut force = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -2463,10 +2499,13 @@ fn parse_lease_acquire(args: &[String]) -> Result<LeaseAction, CliError> {
                 ));
             }
             pid = Some(parse_pid_value(&val)?);
+        } else if allow_force && arg == "--force" {
+            force = true;
+            idx += 1;
         } else if arg.starts_with('-') {
             return Err(CliError::bad_request(
                 "unsupported_option",
-                format!("unknown option \"{arg}\" for lease acquire"),
+                format!("unknown option \"{arg}\" for {label}"),
             ));
         } else if device.is_none() {
             device = Some(crate::lease::validate_lease_device(arg)?);
@@ -2474,17 +2513,28 @@ fn parse_lease_acquire(args: &[String]) -> Result<LeaseAction, CliError> {
         } else {
             return Err(CliError::bad_request(
                 "bad_request",
-                format!("unexpected positional argument \"{arg}\" for lease acquire"),
+                format!("unexpected positional argument \"{arg}\" for {label}"),
             ));
         }
     }
 
-    Ok(LeaseAction::Acquire {
-        device,
-        ttl_secs: ttl_secs.unwrap_or(crate::lease::DEFAULT_LEASE_TTL_SECS),
-        holder,
-        pid,
-    })
+    let resolved_ttl = ttl_secs.unwrap_or(crate::lease::DEFAULT_LEASE_TTL_SECS);
+    if allow_force {
+        Ok(LeaseAction::Claim {
+            device,
+            ttl_secs: resolved_ttl,
+            holder,
+            pid,
+            force,
+        })
+    } else {
+        Ok(LeaseAction::Acquire {
+            device,
+            ttl_secs: resolved_ttl,
+            holder,
+            pid,
+        })
+    }
 }
 
 fn parse_lease_renew(args: &[String]) -> Result<LeaseAction, CliError> {
@@ -2540,6 +2590,10 @@ fn parse_lease_renew(args: &[String]) -> Result<LeaseAction, CliError> {
 }
 
 fn parse_lease_release(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_release_impl(args, "lease release")
+}
+
+fn parse_lease_release_impl(args: &[String], label: &str) -> Result<LeaseAction, CliError> {
     let mut device: Option<String> = None;
     let mut token: Option<String> = None;
     let mut force = false;
@@ -2556,7 +2610,7 @@ fn parse_lease_release(args: &[String]) -> Result<LeaseAction, CliError> {
         } else if arg.starts_with('-') {
             return Err(CliError::bad_request(
                 "unsupported_option",
-                format!("unknown option \"{arg}\" for lease release"),
+                format!("unknown option \"{arg}\" for {label}"),
             ));
         } else if device.is_none() {
             device = Some(crate::lease::validate_lease_device(arg)?);
@@ -2564,7 +2618,7 @@ fn parse_lease_release(args: &[String]) -> Result<LeaseAction, CliError> {
         } else {
             return Err(CliError::bad_request(
                 "bad_request",
-                format!("unexpected positional argument \"{arg}\" for lease release"),
+                format!("unexpected positional argument \"{arg}\" for {label}"),
             ));
         }
     }

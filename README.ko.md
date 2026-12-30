@@ -45,15 +45,15 @@ phone snapshot
 
 사전 빌드된 npm 및 GitHub Release 바이너리는 macOS(`arm64`, `x64`)와 Linux(`x64`)를 지원합니다. Windows와 Linux(`arm64`)는 Rust로 소스에서 빌드해야 합니다(`git clone https://github.com/lusor-ai/phone-cli && cd phone-cli/crates && cargo build --release -p phone-cli`).
 
-## v0.7.1에 포함된 기능
+## v0.7.2에 포함된 기능
 
-[github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli)의 `phone-cli` `v0.7.1`은 25개의 플랫 CLI 명령어, `--format <compact|markdown|json>`(별칭 `md`), 내장 스킬 파일 4개, MCP 도구 이름 16개(stdio 및 루프백 Streamable HTTP)를 제공합니다.
+[github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli)의 `phone-cli` `v0.7.2`는 27개의 플랫 CLI 명령어 전체, `--format <compact|markdown|json>`(별칭 `md`), 내장 스킬 파일 4개, MCP 도구 이름 16개(stdio 및 루프백 Streamable HTTP)를 제공합니다.
 
 - **전용 `phone no-thanks` 명령어 (`v0.7.1`).** 연결된 로컬 iPhone 또는 Android 기기에서 설정 앱 정보 또는 iOS 홈 화면 길게 누르기를 통해 Claude(`com.anthropic.claude`)를 제거하고 삭제를 검증합니다(25개 이상 언어와 다중 페이지 SpringBoard 지원, 모호한 상태에서는 안전하게 거부; 직접 OS 제거는 `--direct` / `--confirm`으로 명시 확인).
 
 - **영구 웜 로컬 데몬 및 상주 Android Helper DEX (`v0.7.0`).** `phone daemon start|stop|status`가 소유자 전용 Unix 소켓(Windows에서는 256비트 Bearer 토큰 루프백 TCP)에서 기기 세션을 유지하며 `--idle-secs`(기본 `300`, `0` 비활성화)와 `--daemon` / `--daemon-sock`을 지원합니다. Android에서는 MIT 상주 Helper DEX(`PHONE_CLI_ANDROID_DEX`, 기본 `--stdio` 파이프)가 Wi-Fi ADB, USB ADB, Android 에뮬레이터에서 읽기와 액션을 가속하고 미설치 시 일반 `adb`로 폴백합니다.
 - **서버리스 무데몬 USB/Wi-Fi 전송 (`v0.7.0`).** 순수 Rust Direct ADB(`--direct-adb` / `PHONE_CLI_DIRECT_ADB=1`, `nusb` USB + Wireless ADB TLS 1.3 및 `phone android pair` TLS 1.3 + Ed25519 SPAKE2 페어링)와 내장 Linux `usbmuxd`(`--embedded-usbmuxd` / `PHONE_CLI_EMBEDDED_USBMUXD=1`, Linux에서 `/var/run/usbmuxd` 부재 시 자동 활성화)로 외부 `adb` / `usbmuxd` 데몬 없이 동작합니다.
-- **멀티 에이전트 동시성: Streamable HTTP MCP 및 기기 TTL 리스 (`v0.7.0`).** `phone mcp --http [127.0.0.1:8788]`가 `Mcp-Session-Id` 세션 격리, DNS 리바인딩 가드, 선택적 `--bearer-token-env` 인증을 갖춘 루프백 전용 Streamable HTTP MCP 서버를 제공하며 `phone mcp add`(`phone add-mcp`)로 클라이언트 설정 스니펫을 출력합니다. `phone lease acquire|renew|release|status`와 `--lease` / `--wait-secs`가 기기별 배타적 TTL 리스와 죽은 PID 자동 회수를 제공합니다.
+- **멀티 에이전트 동시성: Streamable HTTP MCP 및 기기 단일 드라이버 리스.** `phone mcp --http [127.0.0.1:8788]`가 `Mcp-Session-Id` 세션 격리, DNS 리바인딩 가드, 선택적 `--bearer-token-env` 인증을 갖춘 루프백 전용 Streamable HTTP MCP 서버를 제공하며 `phone mcp add`(`phone add-mcp`)로 클라이언트 설정 스니펫을 출력합니다. 최상위 `phone claim` / `phone release`(`v0.7.2`)와 `phone lease acquire|renew|release|status`(`v0.7.0`)가 동일한 `~/.phone-cli/leases.json` 저장소와 `--lease` / `--wait-secs`로 기기별 배타적 TTL 리스와 죽은 PID 자동 회수를 제공합니다. 비대화형 파이프, CI, JSON, MCP 실행에서는 불필요한 대화형 알림을 출력하지 않습니다.
 - **옵트인 무키 로컬 하이브리드 비전 및 Set-of-Mark (`v0.7.0`).** `phone setup vision`(`phone vision <setup|status>`)이 `Apache-2.0` / `MIT` ONNX 모델을 `SHA-256` 검증 후 `~/.cache/phone-cli/vision/`에 설치하며, `phone snapshot` / `phone read`의 `--read <tree|hybrid>`와 `--som` / `--som-out`(로컬 전용)이 macOS Apple Vision, 선택적 ONNX Runtime, 로컬 `tesseract`, 내장 대비 UI 박스 검출기를 네이티브 접근성 트리와 결합합니다.
 - **아웃오브프로세스 Linux `x86sim` 시뮬레이터 드라이버 (`v0.7.0`).** `x86_64` Linux에서 사용자가 별도 설치한 `x86sim`(`--x86sim-bin`/`X86SIM_BIN`, 루프백 `--x86sim-url`/`X86SIM_URL`, `--x86sim-sock`/`X86SIM_SOCK`)을 통해 iOS, iPadOS, tvOS, watchOS, visionOS 시뮬레이터를 GPL 코드 링크 없이 아웃오브프로세스로 제어합니다.
 - **Tier 3 네이티브 macOS 데스크톱 제어 (`v0.7.0`).** macOS에서 `--platform macos`(별칭 `mac`, `desktop` 또는 `-d macos`)를 지정하면 Apple의 `AXUIElement`, `CGEvent`, `/usr/sbin/screencapture` API로 로컬 Mac 데스크톱 앱을 동일한 세대별 `{ ref, seq }` 참조, `--som` 오버레이, 단축키 조합(예: `cmd+c`)으로 제어할 수 있습니다. macOS 손쉬운 사용 권한(스크린샷 및 `--som`은 화면 기록 권한 포함)이 필요하며 로컬 전용(`--cloud` 및 모바일 전송 플래그와 병행 불가)이고, 기본 폰 자동 선택을 가로채지 않으며 Streamable HTTP MCP에서는 Bearer 인증(`phone mcp --http --bearer-token-env <VAR>`)이 필수입니다.
@@ -78,10 +78,26 @@ phone snapshot
 
 ## 1프롬프트 에이전트 설정
 
-아래 프롬프트를 Claude Code, Codex, Cursor, Gemini CLI, OpenClaw, Hermes, Pi에 붙여 넣으세요.
+### 설정 프롬프트 복사 (Copy setup prompt)
+
+아래 프롬프트를 Claude Code, Codex, Cursor, Gemini CLI, OpenClaw, Hermes, Pi에 붙여 넣으세요(MIT, 계정 및 모델 API 키 불필요).
 
 ```text
-Install phone-cli (`npm install -g phone-cli`, or run each command below with `npx -y phone-cli`), register the skill (`phone skill install`, or `phone skill install --agent <claude|codex|cursor|gemini|openclaw|hermes|pi> --scope user`, or `phone skill install --dir <client-skills-dir>`), run `phone doctor`, and walk me through connecting my iPhone or Android phone using https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/onboarding.md and https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md.
+Install MIT phone-cli (`npm install -g phone-cli`, or run each command with `npx -y phone-cli`, zero account or LLM API key required), register the skill (`phone skill install`), run `phone doctor` and `phone devices`, and walk me through connecting my iPhone (iOS 27+ over USB, Wi-Fi, or Tailscale, or WDA/Simulator), Android (Wi-Fi, USB, or Emulator), or local vphone-cli 3.x device using https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/onboarding.md and https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md. When multiple agents share a device, claim it first with `phone claim <device> --ttl 120 --holder <agent>` and release it afterward with `phone release <device> --token <token>`.
+```
+
+### 바로 붙여 넣는 `AGENTS.md` 스니펫
+
+프로젝트의 `AGENTS.md`(또는 `CLAUDE.md`)에 아래 짧은 블록을 추가하면 Claude Code, Codex, Cursor, Pi가 매 세션에서 기본적으로 `phone-cli`를 사용합니다.
+
+```markdown
+## Mobile devices (phone-cli)
+
+Use `phone` (`phone-cli`, MIT, zero account or model key) as the default tool for real iPhones (iOS 27+ USB, Wi-Fi, or Tailscale; older iOS and Xcode Simulators via `phone wda` or `--wda-url`), Android phones and emulators (Wi-Fi, USB, or Direct ADB), and local `vphone-cli` 3.x guests.
+
+- Run `phone devices` to list ready targets (or `phone doctor` if none appear).
+- When running parallel agents against a shared device, claim it first with `phone claim <device> --ttl 120 --holder <agent> --json`, pass `--lease <token>` on commands, and finish with `phone release <device> --token <token>`.
+- Read screens with `phone snapshot -i` (or `phone read -i`), then act using generational refs (`phone tap eN --seq <n>`, `phone type "text" --ref eN --seq <n>`). Always take a fresh `phone snapshot -i` after a screen change or `stale_ref` error.
 ```
 
 `--agent`나 `--dir`/`--target` 없이 `phone skill install`을 실행하면 홈 디렉터리(`--scope user`, 기본값) 또는 현재 워크스페이스(`--scope project`)에서 기존 에이전트 루트(`.claude`, `.codex`, `.cursor`, `.gemini`, `.openclaw`, `.hermes`, `.pi/agent` 또는 `.pi`, `.agents`)를 스캔해 감지된 모든 에이전트 디렉터리에 4개 스킬 파일을 한 번에 설치하고 설치 경로를 출력합니다. 해당 디렉터리가 아직 없으면 `.agents/skills/phone/SKILL.md`로 폴백합니다. `--agent <name>`으로 특정 에이전트만 지정하거나 `--dir <dir>`(별칭 `--target <dir>`)로 원하는 폴더를 지정할 수도 있습니다.
@@ -210,14 +226,14 @@ phone browser tabs
 | `--daemon` | 로컬 명령어를 영구 웜 로컬 데몬으로 라우팅합니다(환경 변수 `PHONE_CLI_DAEMON=1`). |
 | `--daemon-sock <path>` | 데몬 Unix 소켓 경로를 재정의합니다(환경 변수 `PHONE_CLI_DAEMON_SOCK`). |
 | `--session <name>`, `--id <name>` | `~/.phone-cli/sessions/`에 저장되는 기본 기기별 세션 이름을 재정의합니다. |
-| `--lease <token>` | `phone lease acquire`로 발급받은 활성 기기 리스 토큰을 전달합니다. |
+| `--lease <token>` | `phone claim` 또는 `phone lease acquire`로 발급받은 활성 기기 리스 토큰을 전달합니다. |
 | `--wait-secs <0..3600>` | 리스된 기기가 해제될 때까지 최대 `N`초 대기합니다. |
 | `--format <compact\|markdown\|json>` | 출력 형식을 선택합니다(`compact`, `markdown`, `md`, `json`; `phone map show`는 `mermaid`도 지원). |
 | `--json` | 간결한 텍스트 대신 엄격한 JSON을 출력합니다. |
 
 ### 명령어
 
-`v0.7.1`에서 사용 가능한 25개의 플랫 CLI 명령어입니다.
+`v0.7.2`에 포함된 27개의 플랫 CLI 명령어입니다.
 
 | 명령어 | 사용법 | 설명 |
 | --- | --- | --- |
@@ -243,6 +259,8 @@ phone browser tabs
 | `setup vision` (`vision`) | `phone setup vision [--model default\|ppocr-en\|ui-det\|all\|<id>] [--dir <path>] [--status] [--dry-run]` / `phone vision status [--dir <path>]` | 옵트인 `Apache-2.0` / `MIT` 로컬 ONNX OCR 및 UI 검출 모델을 `SHA-256` 검증 후 `~/.cache/phone-cli/vision/`에 설치하거나 로컬 비전 백엔드 준비 상태를 확인합니다. |
 | `android pair` | `phone android pair <host:port> (<code> \| --code-env <ENV_VAR>)` | 외부 `adb` 바이너리 없이 순수 Rust로 Android 무선 디버깅을 TLS 1.3 + Ed25519 SPAKE2로 페어링합니다(`PHONE_CLI_PAIRING_CODE` 지원). |
 | `skill` | `phone skill [show\|install] [--agent claude\|codex\|cursor\|gemini\|openclaw\|hermes\|pi] [--scope user\|project] [--target\|--dir <dir>]` | 번들된 `phone-cli` 에이전트 스킬 파일 4개(`SKILL.md`, `onboarding.md`, `install.md`, `setup-prompt.md`)를 출력하거나 설치합니다. `--agent`와 `--target`/`--dir`를 생략하면 설치된 로컬 에이전트 디렉터리를 자동 감지해 설치하고(없으면 `.agents/skills/phone/SKILL.md`로 폴백) 설치된 모든 경로를 출력합니다. |
+| `claim` | `phone claim [device] [--ttl-secs <1..86400> \| --ttl <1..86400>] [--holder <label>] [--pid <pid>] [--wait-secs <0..3600>] [--force]` | 지정한 기기 또는 단독 준비 로컬 기기에 대한 배타적 단일 드라이버 리스를 획득합니다(`~/.phone-cli/leases.json` 공유). 다른 에이전트가 점유 중이고 `--force`가 없으면 현재 소유자, PID, 남은 TTL과 함께 `device_leased` 오류를 반환합니다. |
+| `release` | `phone release [device] [--token <token> \| --lease <token>] [--force]` | `--token` 또는 전역 `--lease`로 활성 기기 리스를 해제하거나 명시적 `<device>`와 `--force`로 강제 해제합니다. |
 | `lease` | `phone lease <acquire\|renew\|release\|status> [device] [--ttl-secs <1..86400>] [--holder <label>] [--pid <pid>] [--token <token>] [--force]` | 멀티 에이전트 동시 제어를 위해 단조 펜싱 토큰과 죽은 PID 회수를 지원하는 기기별 배타적 TTL 리스(`~/.phone-cli/leases.json`)를 획득, 갱신, 해제, 조회합니다. |
 | `daemon` | `phone daemon <start [--idle-secs <0..86400>] [--foreground] \| stop \| status>` | 반복 CLI 호출과 상주 Android Helper DEX 채널을 유지하는 영구 웜 로컬 데몬을 시작, 중지, 조회합니다. |
 | `mcp` | `phone mcp [--http [<addr> \| --bind <addr> \| --port <n>]] [--bearer-token-env <ENV_VAR>]` / `phone mcp add [all\|claude\|cursor\|codex\|pi] [--http [url]] [--bearer-token-env <ENV_VAR>]` | 로컬 또는 `--cloud`로 stdio 또는 루프백 Streamable HTTP JSON-RPC 2.0 MCP 서버를 시작하거나(16개 도구 이름: `tools/list` 15개 + `phone_cdp` 별칭, `--http`에서는 `<addr>`, `--bind <addr>`, `--port <n>` 중 하나만 선택, HTTP에서 macOS 데스크톱 제어 시 `--bearer-token-env` 필수) 클라이언트 설정 스니펫을 출력합니다(`phone add-mcp`). |
