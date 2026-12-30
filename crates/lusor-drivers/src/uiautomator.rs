@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 
-use lusor_format::{Bounds, NodeFlags, StructuredNode};
+use crate::interact::{InteractElement, RawScreen};
+use lusor_format::{format_elements, Bounds, FormatOptions, NodeFlags, StructuredNode};
 use serde::{Deserialize, Serialize};
 
 /// Screen dimensions in device pixels.
@@ -577,19 +578,39 @@ fn build_structured_node(
     }
 }
 
-// At the closing tag we know the full subtree. A filtered wrapper leaves a depth gap.
-fn wraps_label(subtree: &[StructuredNode]) -> bool {
+// The closing tag bounds the whole subtree. An adjacent text node alone
+// cannot distinguish a child from a sibling or an omitted wrapper.
+fn recover_control_name(subtree: &mut [StructuredNode]) {
     let [parent, child] = subtree else {
-        return false;
+        return;
     };
-    child.depth == parent.depth + 1
-        && parent.bounds == child.bounds
-        && lusor_format::is_interactive(parent)
-        && !lusor_format::is_actionable(child)
-        && parent.flags.password != Some(true)
-        && child.flags.password != Some(true)
-        && !lusor_format::is_editable(parent)
-        && !lusor_format::is_editable(child)
+    if !parent.flags.clickable
+        || !parent.flags.enabled
+        || parent.text.is_some()
+        || parent.content_desc.is_some()
+        || !parent.class_name.starts_with("android.")
+        || parent.flags.password == Some(true)
+        || lusor_format::is_editable(parent)
+        || child.depth != parent.depth + 1
+        || child.bounds != parent.bounds
+        || child.flags.password == Some(true)
+        || child.flags.focused
+        || lusor_format::is_actionable(child)
+        || (child.flags.checked == Some(true) && parent.flags.checked != Some(true))
+        || (child.flags.selected == Some(true) && parent.flags.selected != Some(true))
+        || !matches!(
+            child.class_name.as_str(),
+            "android.widget.TextView" | "android.widget.ImageView"
+        )
+    {
+        return;
+    }
+    parent.text = child
+        .text
+        .as_ref()
+        .or(child.content_desc.as_ref())
+        .filter(|s| s.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace()))
+        .cloned();
 }
 
 fn parse_uiautomator_internal(
@@ -598,7 +619,7 @@ fn parse_uiautomator_internal(
     apply_rotation: bool,
     collect_nodes: bool,
     collect_packages: bool,
-    mut label_parents: Option<&mut Vec<usize>>,
+    mut raw_elements: Option<&mut Vec<InteractElement>>,
 ) -> ParsedHierarchy {
     let mut rotation = 0u32;
     let mut saw_hierarchy = false;
@@ -653,11 +674,8 @@ fn parse_uiautomator_internal(
         }
 
         if token.closing {
-            if let (Some(Some(index)), Some(labels)) = (parents.pop(), label_parents.as_deref_mut())
-            {
-                if wraps_label(&nodes[index..]) {
-                    labels.push(index);
-                }
+            if let (Some(Some(index)), Some(_)) = (parents.pop(), &raw_elements) {
+                recover_control_name(&mut nodes[index..]);
             }
             continue;
         }
@@ -675,14 +693,18 @@ fn parse_uiautomator_internal(
 
             if collect_nodes {
                 index = Some(nodes.len());
-                nodes.push(build_structured_node(
+                let node = build_structured_node(
                     nodes.len() + 1,
                     &attrs,
                     bounds,
                     parents.len(),
                     visible,
                     parents.last().is_some_and(Option::is_some),
-                ));
+                );
+                if let Some(elements) = &mut raw_elements {
+                    elements.push(InteractElement::from_structured_node(&node));
+                }
+                nodes.push(node);
             }
         }
 
@@ -713,17 +735,20 @@ pub fn parse_uiautomator_hierarchy(
     parse_uiautomator_internal(xml, physical_screen, true, true, true, None)
 }
 
-/// Parses the same tree and returns the sorted indices of interactive parents with just one
-/// inert, same-frame direct child. Only the XML walk can distinguish an omitted wrapper.
+/// Build one Android snapshot. Capture raw elements before naming wrappers
+/// in the display tree so selectors still match exactly the original nodes.
 #[must_use]
-pub fn parse_uiautomator_with_label_parents(
-    xml: &str,
-    physical_screen: Option<ScreenSize>,
-) -> (ParsedHierarchy, Vec<usize>) {
-    let mut parents = Vec::new();
+pub fn parse_uiautomator_snapshot(xml: &str, physical_screen: Option<ScreenSize>) -> RawScreen {
+    let mut elements = Vec::new();
     let parsed =
-        parse_uiautomator_internal(xml, physical_screen, true, true, true, Some(&mut parents));
-    (parsed, parents)
+        parse_uiautomator_internal(xml, physical_screen, true, true, true, Some(&mut elements));
+    let formatted = format_elements(&parsed.nodes, &FormatOptions::default());
+    RawScreen {
+        size: parsed.screen,
+        app: parsed.package_name,
+        elements,
+        formatted: Some(formatted.elements),
+    }
 }
 
 /// Infers the dominant visible Android package name from a `uiautomator` XML dump.

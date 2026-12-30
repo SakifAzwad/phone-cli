@@ -14,12 +14,12 @@ use lusor_drivers::adb::{
     AdbError, DeviceOs as DriverDeviceOs, FormFactor,
 };
 use lusor_drivers::interact::{
-    FillDispatch, Frame, InteractBackend, InteractElement, InteractEngine, InteractError, Point,
-    RawScreen, SnapshotScreen, Target,
+    FillDispatch, Frame, InteractBackend, InteractEngine, InteractError, Point, RawScreen,
+    SnapshotScreen, Target,
 };
-use lusor_drivers::uiautomator::{parse_uiautomator_with_label_parents, ScreenSize};
+use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
 use lusor_drivers::wda::{format_rect, WdaStatus};
-use lusor_format::{app_id_for, format_elements, FormatOptions, Platform, PressKey};
+use lusor_format::{app_id_for, Platform, PressKey};
 use lusor_ios_native::{same_udid, RemoteIosHost, RemotePairingStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,7 +61,7 @@ use crate::macos::{
     MACOS_DEVICE_ID,
 };
 use crate::output::{
-    compact_with_labels, encode_base64, json_with_labels, markdown_with_labels, CliError,
+    encode_base64, format_snapshot_compact, format_snapshot_markdown, snapshot_to_json, CliError,
     CommandOutput,
 };
 use crate::record::RecordDevice;
@@ -534,7 +534,6 @@ pub(crate) struct LocalAdbBackend {
     transport: AdbTransportMode,
     dex: Option<AndroidDexClient>,
     dex_attempted: bool,
-    label_parents: Vec<usize>,
 }
 
 impl LocalAdbBackend {
@@ -543,7 +542,6 @@ impl LocalAdbBackend {
             transport: AdbTransportMode::System(client),
             dex: None,
             dex_attempted: false,
-            label_parents: Vec::new(),
         }
     }
 
@@ -556,7 +554,6 @@ impl LocalAdbBackend {
                 },
                 dex: None,
                 dex_attempted: false,
-                label_parents: Vec::new(),
             }
         } else {
             Self::new(AdbClient::new(serial))
@@ -569,7 +566,6 @@ impl LocalAdbBackend {
             transport: AdbTransportMode::System(client),
             dex: Some(dex),
             dex_attempted: true,
-            label_parents: Vec::new(),
         }
     }
 
@@ -582,7 +578,6 @@ impl LocalAdbBackend {
             },
             dex: None,
             dex_attempted: true,
-            label_parents: Vec::new(),
         }
     }
 
@@ -743,26 +738,6 @@ pub(crate) fn phone_permission_prompt_type_error(package: &str) -> String {
     )
 }
 
-/// Keep label candidates beside the capture. Raw elements remain usable for selectors and replay.
-pub(crate) fn android_xml_screen(xml: &str, size: Option<ScreenSize>) -> (RawScreen, Vec<usize>) {
-    let (parsed, labels) = parse_uiautomator_with_label_parents(xml, size);
-    let formatted = format_elements(&parsed.nodes, &FormatOptions::default());
-    let elements = parsed
-        .nodes
-        .iter()
-        .map(InteractElement::from_structured_node)
-        .collect();
-    (
-        RawScreen {
-            size: parsed.screen,
-            app: parsed.package_name,
-            elements,
-            formatted: Some(formatted.elements),
-        },
-        labels,
-    )
-}
-
 impl InteractBackend for LocalAdbBackend {
     fn platform(&self) -> Platform {
         Platform::Android
@@ -793,7 +768,6 @@ impl InteractBackend for LocalAdbBackend {
     }
 
     fn read_screen(&mut self) -> Result<RawScreen, String> {
-        self.label_parents.clear();
         if let Some(dex) = self.ensure_dex() {
             match dex.snapshot() {
                 Ok(res) => return Ok(res.screen),
@@ -802,19 +776,17 @@ impl InteractBackend for LocalAdbBackend {
                 }
             }
         }
-        let (screen, labels) = if self.is_direct_adb() {
-            self.ensure_direct_session()?
-                .capture_ui_with_labels()
-                .map_err(|e| e.to_string())?
-        } else {
-            let AdbTransportMode::System(client) = &self.transport else {
-                return Err("missing Android client".to_string());
-            };
-            let xml = client.dump_ui_xml().map_err(|e| e.to_string())?;
-            android_xml_screen(&xml, client.wm_size().ok())
+        if self.is_direct_adb() {
+            return self
+                .ensure_direct_session()?
+                .capture_ui()
+                .map_err(|e| e.to_string());
+        }
+        let AdbTransportMode::System(client) = &self.transport else {
+            return Err("missing Android client".to_string());
         };
-        self.label_parents = labels;
-        Ok(screen)
+        let xml = client.dump_ui_xml().map_err(|e| e.to_string())?;
+        Ok(parse_uiautomator_snapshot(&xml, client.wm_size().ok()))
     }
 
     fn tap(&mut self, point: Point) -> Result<(), String> {
@@ -4304,12 +4276,6 @@ pub(crate) fn open_local_live_device(global: &GlobalOptions) -> Result<LocalLive
     })
 }
 
-impl LocalLiveDevice {
-    pub(crate) fn label_parents(&self) -> &[usize] {
-        self.engine.backend().label_parents()
-    }
-}
-
 impl LiveDevice for LocalLiveDevice {
     fn platform(&self) -> Platform {
         self.engine.platform()
@@ -4494,13 +4460,6 @@ impl InteractBackend for BoxedLocalBackend {
 }
 
 impl WarmDeviceBackend for BoxedLocalBackend {
-    fn label_parents(&self) -> &[usize] {
-        match self {
-            Self::Android(adb) => &adb.label_parents,
-            _ => &[],
-        }
-    }
-
     fn driver_name(&self) -> &'static str {
         Self::driver_name(self)
     }
@@ -4655,30 +4614,18 @@ pub fn format_snapshot_output(
     format: OutputFormat,
     include_markdown_field: bool,
 ) -> CommandOutput {
-    format_snapshot_with_labels(screen, interactive, format, include_markdown_field, &[])
-}
-
-pub(crate) fn format_snapshot_with_labels(
-    screen: &SnapshotScreen,
-    interactive: bool,
-    format: OutputFormat,
-    include_markdown_field: bool,
-    labels: &[usize],
-) -> CommandOutput {
     let text = match format {
-        OutputFormat::Markdown => markdown_with_labels(screen, interactive, labels),
-        OutputFormat::Compact | OutputFormat::Json => {
-            compact_with_labels(screen, interactive, labels)
-        }
+        OutputFormat::Markdown => format_snapshot_markdown(screen, interactive),
+        OutputFormat::Compact | OutputFormat::Json => format_snapshot_compact(screen, interactive),
     };
-    let mut json_val = json_with_labels(screen, interactive, labels);
+    let mut json_val = snapshot_to_json(screen, interactive);
     if let Value::Object(map) = &mut json_val {
         map.insert("interactive".to_string(), json!(interactive));
         map.insert("format".to_string(), json!(format.as_str()));
         if include_markdown_field || format == OutputFormat::Markdown {
             map.insert(
                 "markdown".to_string(),
-                json!(markdown_with_labels(screen, interactive, labels)),
+                json!(format_snapshot_markdown(screen, interactive)),
             );
         }
     }
@@ -5091,14 +5038,12 @@ fn execute_local_snapshot_or_read(
     engine.backend_mut().set_hybrid_vision(want_hybrid);
 
     if !want_hybrid && screenshot.is_none() && som.is_none() {
-        let screen = engine.state().map_err(map_interact_error)?;
-        let mut out = format_snapshot_with_labels(
-            &screen,
+        let mut out = execute_engine_snapshot_with_format(
+            engine,
             interactive,
             format,
             include_markdown_field,
-            engine.backend().inner.label_parents(),
-        );
+        )?;
         attach_hybrid_vision_metadata(&mut out, read, None);
         return Ok(out);
     }
@@ -5133,13 +5078,7 @@ fn execute_local_snapshot_or_read(
         (screen, png, None)
     };
 
-    let mut out = format_snapshot_with_labels(
-        &screen,
-        interactive,
-        format,
-        include_markdown_field,
-        engine.backend().inner.label_parents(),
-    );
+    let mut out = format_snapshot_output(&screen, interactive, format, include_markdown_field);
     attach_hybrid_vision_metadata(&mut out, read, hybrid_summary.as_ref());
     if let Some(shot_spec) = screenshot {
         attach_snapshot_screenshot(&mut out, screen.seq, &png_bytes, shot_spec)?;

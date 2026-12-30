@@ -35,7 +35,7 @@ use lusor_drivers::adb::{
     FormFactor, ANDROID_FOREGROUND_COMMAND,
 };
 use lusor_drivers::interact::RawScreen;
-use lusor_drivers::uiautomator::ScreenSize;
+use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, Direction as UsbDirection, In, Out};
 use nusb::{Device as UsbDevice, Endpoint, Interface as UsbInterface, MaybeFuture};
@@ -54,7 +54,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 
-use crate::backend::{android_xml_screen, single_quote_sh};
+use crate::backend::single_quote_sh;
 use crate::device_aliases::write_private_file_atomic;
 use crate::output::{decode_base64, encode_base64};
 
@@ -3328,12 +3328,6 @@ impl DirectAdbSession {
     ///
     /// Returns [`DirectAdbError`] if dumping or parsing the UI hierarchy fails.
     pub fn capture_ui(&mut self) -> Result<RawScreen, DirectAdbError> {
-        self.capture_ui_with_labels().map(|(screen, _)| screen)
-    }
-
-    pub(crate) fn capture_ui_with_labels(
-        &mut self,
-    ) -> Result<(RawScreen, Vec<usize>), DirectAdbError> {
         let size = self.wm_size().unwrap_or(ScreenSize {
             width: 1080,
             height: 2400,
@@ -3346,7 +3340,7 @@ impl DirectAdbSession {
                 "uiautomator dump did not emit XML hierarchy".to_string(),
             ));
         };
-        Ok(android_xml_screen(&xml[xml_start..], Some(size)))
+        Ok(parse_uiautomator_snapshot(&xml[xml_start..], Some(size)))
     }
 
     /// Taps screen pixel coordinates `(x, y)` via `input tap`.
