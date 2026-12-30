@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lusor_drivers::interact::{InteractElement, RawScreen};
-use lusor_drivers::uiautomator::ScreenSize;
+use lusor_drivers::uiautomator::{recover_control_names, ScreenSize};
 use lusor_format::{
     format_elements, Bounds, FormatOptions, NodeFlags, NodeRange, NodeRow, ScrollAxis,
     StructuredNode,
@@ -1694,11 +1694,14 @@ pub fn parse_dex_capture_to_raw_screen(capture: &Value) -> Result<RawScreen, And
                 .map(|(pkg, _)| pkg)
         });
 
-    let formatted = format_elements(&structured_nodes, &FormatOptions::default());
+    // As in `parse_uiautomator_snapshot`: selectors keep the original elements, and
+    // recovered names go only into the display tree.
     let elements = structured_nodes
         .iter()
         .map(InteractElement::from_structured_node)
         .collect();
+    recover_control_names(&mut structured_nodes, size);
+    let formatted = format_elements(&structured_nodes, &FormatOptions::default());
 
     Ok(RawScreen {
         size,

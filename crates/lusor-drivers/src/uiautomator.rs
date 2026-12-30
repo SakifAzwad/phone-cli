@@ -578,39 +578,126 @@ fn build_structured_node(
     }
 }
 
-// The closing tag bounds the whole subtree. An adjacent text node alone
-// cannot distinguish a child from a sibling or an omitted wrapper.
-fn recover_control_name(subtree: &mut [StructuredNode]) {
-    let [parent, child] = subtree else {
+/// Names every unnamed control in a flat, pre-order node list, such as the capture of the
+/// on-device helper. A subtree is the run of deeper nodes after its root. The list has no closing
+/// tags, so text of a left-out neighbor can look like a child. The bounds check rejects it unless it
+/// lies inside the control.
+pub fn recover_control_names(nodes: &mut [StructuredNode], screen: Option<ScreenSize>) {
+    for start in 0..nodes.len() {
+        let depth = nodes[start].depth;
+        let len = nodes[start + 1..]
+            .iter()
+            .take_while(|node| node.depth > depth)
+            .count();
+        recover_control_name(&mut nodes[start..=start + len], screen);
+    }
+}
+
+/// Names an unnamed clickable control from the text inside it.
+///
+/// `subtree` is the control followed by all its descendants. Text that belongs to another
+/// control in it, to an editable or password field, or to an omitted wrapper is never used.
+/// As in `phone map`, a child with a title ID wins, then the first text.
+fn recover_control_name(subtree: &mut [StructuredNode], screen: Option<ScreenSize>) {
+    let Some((control, inside)) = subtree.split_first_mut() else {
         return;
     };
-    if !parent.flags.clickable
-        || !parent.flags.enabled
-        || parent.text.is_some()
-        || parent.content_desc.is_some()
-        || !parent.class_name.starts_with("android.")
-        || parent.flags.password == Some(true)
-        || lusor_format::is_editable(parent)
-        || child.depth != parent.depth + 1
-        || child.bounds != parent.bounds
-        || child.flags.password == Some(true)
-        || child.flags.focused
-        || lusor_format::is_actionable(child)
-        || (child.flags.checked == Some(true) && parent.flags.checked != Some(true))
-        || (child.flags.selected == Some(true) && parent.flags.selected != Some(true))
-        || !matches!(
-            child.class_name.as_str(),
-            "android.widget.TextView" | "android.widget.ImageView"
-        )
+    if !control.flags.clickable
+        || !control.flags.enabled
+        || control.flags.scrollable
+        || control.text.is_some()
+        || control.content_desc.is_some()
+        || !control.class_name.starts_with("android.")
+        || control.flags.password == Some(true)
+        || lusor_format::is_editable(control)
+        || is_page_container(control, screen)
+        || inside.iter().any(|node| node.flags.scrollable)
     {
         return;
     }
-    parent.text = child
-        .text
-        .as_ref()
-        .or(child.content_desc.as_ref())
-        .filter(|s| s.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace()))
-        .cloned();
+
+    let mut title: Option<&str> = None;
+    let mut first: Option<&str> = None;
+    let mut image: Option<&str> = None;
+    let mut path = vec![control.depth];
+    let mut skipped: Option<usize> = None;
+    for node in &*inside {
+        if skipped.is_some_and(|depth| node.depth > depth) {
+            continue;
+        }
+        skipped = None;
+        path.retain(|&depth| depth < node.depth);
+        // A gap in depth means that the real parent was left out of the capture.
+        let orphan = path.last().is_none_or(|&depth| depth + 1 != node.depth);
+        if orphan
+            || lusor_format::is_actionable(node)
+            || lusor_format::is_editable(node)
+            || node.flags.password == Some(true)
+        {
+            skipped = Some(node.depth);
+            continue;
+        }
+        path.push(node.depth);
+        // A focused, checked or selected child keeps its own line and state.
+        if node.flags.focused
+            || (node.flags.checked == Some(true) && control.flags.checked != Some(true))
+            || (node.flags.selected == Some(true) && control.flags.selected != Some(true))
+            || !bounds_contain(control.bounds, node.bounds)
+        {
+            continue;
+        }
+        let readable = |s: &&str| s.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace());
+        let desc = node.content_desc.as_deref().filter(readable);
+        match node.class_name.as_str() {
+            "android.widget.TextView" => {
+                let Some(text) = node.text.as_deref().filter(readable).or(desc) else {
+                    continue;
+                };
+                if title.is_none() && has_title_id(node) {
+                    title = Some(text);
+                }
+                first = first.or(Some(text));
+            }
+            "android.widget.ImageView" => {
+                image = image.or_else(|| node.text.as_deref().filter(readable).or(desc));
+            }
+            _ => {}
+        }
+    }
+
+    let name = title.or(first).or(image).map(ToString::to_string);
+    control.text = name;
+}
+
+fn has_title_id(node: &StructuredNode) -> bool {
+    node.resource_id.as_deref().is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.ends_with("/title") || lower.ends_with("_title")
+    })
+}
+
+/// Lists and pages are not rows. Same classes and 55% height limit as in `phone map`.
+fn is_page_container(node: &StructuredNode, screen: Option<ScreenSize>) -> bool {
+    let class = node.class_name.to_ascii_lowercase();
+    let height = i64::from(node.bounds.bottom) - i64::from(node.bounds.top);
+    [
+        "scrollview",
+        "recyclerview",
+        "listview",
+        "gridview",
+        "viewpager",
+        "webview",
+    ]
+    .iter()
+    .any(|name| class.contains(name))
+        || screen.is_some_and(|size| height * 100 >= i64::from(size.height.max(1)) * 55)
+}
+
+const fn bounds_contain(outer: Bounds, inner: Bounds) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
 }
 
 fn parse_uiautomator_internal(
@@ -675,7 +762,7 @@ fn parse_uiautomator_internal(
 
         if token.closing {
             if let (Some(Some(index)), Some(_)) = (parents.pop(), &raw_elements) {
-                recover_control_name(&mut nodes[index..]);
+                recover_control_name(&mut nodes[index..], Some(effective));
             }
             continue;
         }

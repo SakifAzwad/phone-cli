@@ -1798,7 +1798,7 @@ fn wrapped_label_never_crosses_a_sensitive_or_interactive_control() {
 }
 
 #[test]
-fn wrapped_label_requires_an_unambiguous_direct_child() {
+fn wrapped_label_ignores_siblings_omitted_wrappers_and_other_controls() {
     let button = r#"<node class="android.widget.Button" enabled="true" clickable="true" bounds="[10,10][110,50]">"#;
     let text = r#"<node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][110,50]" />"#;
     for wrapper in [
@@ -1819,15 +1819,142 @@ fn wrapped_label_requires_an_unambiguous_direct_child() {
     }
     for body in [
         format!("{button}</node>{text}"),
-        format!("{button}{text}{text}</node>"),
         format!("{button}{button}{text}</node></node>"),
-        format!("{button}{}</node>", text.replace("110,50", "90,50")),
+        format!("{button}{}</node>", text.replace("110,50", "120,50")),
         format!("{button}{}</node>", text.replace("Other", "\u{fffc}")),
         format!("{button}{}</node>", text.replace("TextView", "EditText")),
         format!("{button}{}</node>", text.replace("TextView", "Button")),
     ] {
         let screen = label_snapshot(&format!("<hierarchy>{body}</hierarchy>"));
         assert_unnamed_control(&screen);
+    }
+}
+
+/// The same tree as an `adb` XML dump and as a capture of the on-device helper.
+fn label_snapshots(xml: &str) -> [SnapshotScreen; 2] {
+    let size = ScreenSize::new(400, 800);
+    let nodes = lusor_drivers::uiautomator::parse_uiautomator_xml(xml, size);
+    let capture = json!({ "screen_dimensions": size, "nodes": nodes });
+    let raw = crate::android_dex::parse_dex_capture_to_raw_screen(&capture).expect("capture");
+    let adb = label_snapshot(xml);
+    let mut helper = adb.clone();
+    helper.elements = raw.elements;
+    for (i, el) in helper.elements.iter_mut().enumerate() {
+        el.r#ref = Some(format!("e{i}"));
+    }
+    helper.formatted = raw.formatted;
+    [adb, helper]
+}
+
+fn interactive_text(screen: &SnapshotScreen) -> String {
+    crate::output::format_snapshot_compact(screen, true)
+}
+
+#[test]
+fn row_names_are_the_same_with_adb_and_the_on_device_helper() {
+    let row = r#"class="android.widget.LinearLayout" clickable="true" enabled="true""#;
+    let text = r#"class="android.widget.TextView" enabled="true""#;
+    let xml = format!(
+        r#"<hierarchy>
+        <node class="android.widget.FrameLayout" bounds="[0,0][400,800]">
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[0,0][90,40]">
+                <node {text} text="Live" bounds="[0,0][90,40]" />
+            </node>
+            <node {row} bounds="[0,100][400,200]">
+                <node class="android.widget.RelativeLayout" enabled="true" bounds="[10,110][300,190]">
+                    <node {text} text="On, may use more battery" resource-id="android:id/summary" bounds="[10,150][300,190]" />
+                    <node {text} text="Adaptive brightness" resource-id="android:id/title" bounds="[10,110][300,150]" />
+                </node>
+                <node class="android.widget.Switch" clickable="true" checkable="true" checked="true" enabled="true" bounds="[320,110][390,190]" />
+            </node>
+            <node {row} bounds="[0,200][400,300]">
+                <node class="android.widget.ImageView" content-desc="Icon" enabled="true" bounds="[0,200][90,300]" />
+                <node {text} text="Lunch for two" bounds="[100,200][300,240]" />
+                <node {text} text="$12" bounds="[100,240][300,280]" />
+            </node>
+            <node {row} bounds="[0,300][400,400]">
+                <node class="android.widget.ImageView" content-desc="Shuffle" enabled="true" bounds="[10,310][90,390]" />
+            </node>
+        </node>
+    </hierarchy>"#
+    );
+    for screen in label_snapshots(&xml) {
+        let compact = interactive_text(&screen);
+        assert!(compact.contains("[e1] button \"Live\""), "{compact}");
+        assert!(
+            compact.contains("[e3] view \"Adaptive brightness\""),
+            "{compact}"
+        );
+        assert!(!compact.contains("battery"), "{compact}");
+        assert!(compact.contains("[e7] switch checked"), "{compact}");
+        assert!(compact.contains("[e8] view \"Lunch for two\""), "{compact}");
+        assert!(compact.contains("[e12] view \"Shuffle\""), "{compact}");
+        // Refs, selectors and the full snapshot keep the original elements.
+        assert_eq!(screen.elements.len(), 14);
+        assert!(screen.elements[3].text.is_none());
+        let full = crate::output::format_snapshot_compact(&screen, false);
+        assert!(full.contains("[e3] view\n"), "{full}");
+        let selector = lusor_drivers::Selector {
+            kind: lusor_drivers::SelectorKind::Text,
+            value: "Adaptive brightness".into(),
+            index: None,
+            exact: true,
+        };
+        assert_eq!(
+            lusor_drivers::match_elements(&screen.elements, &selector),
+            [&screen.elements[6]]
+        );
+    }
+}
+
+#[test]
+fn row_names_never_use_text_of_other_controls_or_private_fields() {
+    let text = r#"<node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][90,50]" />"#;
+    let wrap = |attrs: &str| {
+        format!(
+            r#"<node class="android.view.View" enabled="true" bounds="[10,10][100,50]" {attrs}>{text}</node>"#
+        )
+    };
+    for body in [
+        // Text inside another control.
+        wrap(r#"clickable="true""#),
+        wrap(r#"focusable="true""#),
+        wrap(r#"long-clickable="true""#),
+        wrap(r#"password="true""#),
+        // The control holds a list, so its text is content and not a name.
+        format!("{text}{}", wrap(r#"scrollable="true""#)),
+        text.replace("TextView", "EditText"),
+        text.replace("/>", r#"password="true" />"#),
+        text.replace("/>", r#"selected="true" />"#),
+        text.replace("/>", r#"focused="true" />"#),
+    ] {
+        let xml = format!(
+            r#"<hierarchy><node class="android.widget.LinearLayout" clickable="true" enabled="true" bounds="[10,10][110,50]">{body}</node></hierarchy>"#
+        );
+        for screen in label_snapshots(&xml) {
+            assert_unnamed_control(&screen);
+        }
+    }
+}
+
+#[test]
+fn row_names_skip_lists_and_pages() {
+    let page = r#"<hierarchy><node class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[0,0][400,440]">
+        <node class="android.widget.TextView" text="Page text" enabled="true" bounds="[0,0][400,50]" />
+    </node></hierarchy>"#;
+    for screen in label_snapshots(page) {
+        assert_unnamed_control(&screen);
+    }
+    for screen in label_snapshots(&page.replace("[400,440]", "[400,439]")) {
+        assert!(interactive_text(&screen).contains("[e0] view \"Page text\""));
+    }
+    for class in ["android.widget.ListView", "android.webkit.WebView"] {
+        let list = page
+            .replace("[400,440]", "[400,200]")
+            .replace("android.widget.FrameLayout", class);
+        for screen in label_snapshots(&list) {
+            assert_unnamed_control(&screen);
+        }
     }
 }
 
