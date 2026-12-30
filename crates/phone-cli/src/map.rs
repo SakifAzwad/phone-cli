@@ -2664,14 +2664,27 @@ fn match_prefixed_secret(bytes: &[u8], start: usize) -> Option<usize> {
         (b"ghu_", 8),
         (b"ghs_", 8),
         (b"ghr_", 8),
+        (b"github_pat_", 20),
+        (b"glpat-", 20),
         (b"xoxb-", 8),
         (b"xoxp-", 8),
         (b"xoxa-", 8),
         (b"xoxr-", 8),
         (b"AIza", 12),
         (b"lusor_", 8),
+        // Stripe secret and restricted keys. Publishable `pk_` keys are meant to be public.
+        (b"sk_live_", 16),
+        (b"sk_test_", 16),
+        (b"rk_live_", 16),
+        (b"rk_test_", 16),
+        // Long tails, because `npm_config_registry` and `hf_home` are ordinary names.
+        (b"npm_", 36),
+        (b"hf_", 30),
     ];
     let rest = &bytes[start..];
+    if let Some(end) = match_aws_access_key_id(rest) {
+        return Some(start + end);
+    }
     for &(prefix, min_tail) in PREFIXES {
         if rest.starts_with(prefix) {
             let mut cur = start + prefix.len();
@@ -2684,6 +2697,18 @@ fn match_prefixed_secret(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// AWS access key IDs: `AKIA` or `ASIA` and exactly 16 upper-case letters or digits.
+fn match_aws_access_key_id(rest: &[u8]) -> Option<usize> {
+    const LEN: usize = 20;
+    let id = rest.get(..LEN)?;
+    let known = id.starts_with(b"AKIA") || id.starts_with(b"ASIA");
+    let shaped = id
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let ends = !rest.get(LEN).is_some_and(|b| is_api_key_char(*b));
+    (known && shaped && ends).then_some(LEN)
 }
 
 fn is_b64url_byte(b: u8) -> bool {

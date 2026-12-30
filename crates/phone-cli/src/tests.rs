@@ -3697,6 +3697,52 @@ fn map_validate_and_sanitize_scrub_pii_secrets_points_and_remap_keys() {
 }
 
 #[test]
+fn redacts_github_gitlab_aws_stripe_npm_and_hugging_face_keys() {
+    use crate::map::redact_pii_and_secrets;
+
+    // Built at run time, so secret scanners do not flag this file.
+    for (prefix, tail) in [
+        ("github_pat_", 82),
+        ("glpat-", 20),
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("sk_live_", 24),
+        ("sk_test_", 24),
+        ("rk_live_", 24),
+        ("rk_test_", 24),
+        ("npm_", 36),
+        ("hf_", 34),
+    ] {
+        let key = format!("{prefix}{}", "X7".repeat(tail / 2));
+        for (raw, clean) in [
+            (format!("Key {key}, copy"), "Key [redacted-secret], copy"),
+            (format!("Key {key}."), "Key [redacted-secret]."),
+        ] {
+            assert_eq!(redact_pii_and_secrets(&raw).0, clean, "{prefix}");
+        }
+    }
+}
+
+#[test]
+fn keeps_names_that_only_start_like_a_key() {
+    use crate::map::redact_pii_and_secrets;
+
+    for text in [
+        "github_pat_help",
+        "npm_config_registry",
+        "hf_home",
+        "sk_live_mode",
+        "AKIA",
+        "AKIAH",
+        "ASIAPACIFICREGIONSETTINGS",
+        "ASIA PACIFIC",
+        "task_live_view_container_id",
+    ] {
+        assert_eq!(redact_pii_and_secrets(text), (text.to_string(), 0));
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn map_record_live_polling_infers_transitions_and_flushes_atomically() {
     use crate::map::{load_map_from_path, record_live_map, validate_app_map};
