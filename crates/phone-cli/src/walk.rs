@@ -33,6 +33,7 @@ use crate::output::{
     is_snapshot_element_interactive, parse_formatted_interactivity, short_role, CliError,
     CommandOutput,
 };
+use crate::walk_terms::{match_localized_term, match_resource_id};
 
 /// Default maximum tap steps for `phone walk`.
 pub const DEFAULT_WALK_MAX_STEPS: usize = 20;
@@ -43,7 +44,8 @@ pub const WALK_CHECKPOINT_VERSION: u32 = 1;
 
 const DEFAULT_SETTLE_DELAY: Duration = Duration::from_millis(350);
 
-/// Normalized destructive, auth, payment, communication, and back control denylist.
+/// Normalized destructive, auth, payment, communication, and back control denylist (English).
+/// Other languages live in `walk_terms`.
 pub const WALK_DENYLIST: &[&str] = &[
     "delete",
     "remove",
@@ -55,9 +57,18 @@ pub const WALK_DENYLIST: &[&str] = &[
     "log out",
     "logout",
     "uninstall",
+    "force stop",
+    "disable",
+    "clear data",
+    "clear storage",
     "purchase",
     "buy",
     "pay",
+    "payment",
+    "payments",
+    "transfer",
+    "donate",
+    "confirm",
     "checkout",
     "subscribe",
     "order",
@@ -66,6 +77,9 @@ pub const WALK_DENYLIST: &[&str] = &[
     "publish",
     "call",
     "dial",
+    "sign in",
+    "log in",
+    "login",
     "password",
     "passcode",
     "pin",
@@ -219,9 +233,14 @@ pub struct WalkOutcome {
     pub sanitize_stats: Option<SanitizeStats>,
 }
 
-/// Returns the matching denylist term if `label` contains any blocked word or phrase.
+/// Returns the matching denylist term if `label` contains any blocked word or phrase, in English
+/// or in one of the languages of `walk_terms`.
 #[must_use]
 pub fn match_denylist_term(label: &str) -> Option<&'static str> {
+    match_english_term(label).or_else(|| match_localized_term(label))
+}
+
+fn match_english_term(label: &str) -> Option<&'static str> {
     let normalized = map_name(label);
     if normalized.is_empty() {
         return None;
@@ -396,7 +415,7 @@ fn check_element_denylist(el: &InteractElement, label: &str) -> Option<&'static 
             return Some(term);
         }
     }
-    None
+    el.id.as_deref().and_then(match_resource_id)
 }
 
 /// Loads a [`WalkCheckpoint`] from disk, refusing symlinks, non-regular files, unsupported
