@@ -1997,9 +1997,27 @@ pub fn parse_dex_capture_to_raw_screen(capture: &Value) -> Result<RawScreen, And
                 *node_pkg_counts.entry(pkg.to_string()).or_insert(0) += 1;
             }
         }
+        let password_flag = node_obj
+            .get("password")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                node_obj
+                    .get("flags")
+                    .and_then(|f| f.get("password"))
+                    .and_then(Value::as_bool)
+            })
+            .filter(|&v| v);
+        // The helper reports the placeholder of an empty field in `hint`. `uiautomator dump`
+        // reports it as the text, so use it the same way.
+        let placeholder = node_obj
+            .get("hint")
+            .and_then(Value::as_str)
+            .filter(|hint| password_flag.is_none() && !hint.is_empty());
         let text = node_obj
             .get("text")
             .and_then(Value::as_str)
+            .filter(|text| !text.is_empty() || placeholder.is_none())
+            .or(placeholder)
             .map(ToString::to_string);
         let content_desc = node_obj
             .get("content_desc")
@@ -2029,16 +2047,6 @@ pub fn parse_dex_capture_to_raw_screen(capture: &Value) -> Result<RawScreen, And
         let checkable = json_bool(flags_obj.and_then(|f| f.get("checkable")));
         let checked_raw = json_bool(flags_obj.and_then(|f| f.get("checked")));
         let selected_raw = json_bool(flags_obj.and_then(|f| f.get("selected")));
-        let password_flag = node_obj
-            .get("password")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                flags_obj
-                    .and_then(|f| f.get("password"))
-                    .and_then(Value::as_bool)
-            })
-            .filter(|&v| v);
-
         let flags = NodeFlags {
             clickable: json_bool(flags_obj.and_then(|f| f.get("clickable"))),
             focusable: json_bool(flags_obj.and_then(|f| f.get("focusable"))),
@@ -2448,6 +2456,37 @@ mod tests {
         fn transport_kind(&self) -> DirectAdbTransportKind {
             DirectAdbTransportKind::Mock
         }
+    }
+
+    #[test]
+    fn dex_capture_names_empty_fields_by_their_placeholder() {
+        let field = |text: Value, hint: &str, password: bool| {
+            json!({
+                "class_name": "android.widget.EditText",
+                "text": text,
+                "hint": hint,
+                "password": password,
+                "bounds": { "left": 48, "top": 400, "right": 1032, "bottom": 520 },
+                "depth": 1,
+                "visibility_pct": 100,
+                "flags": { "clickable": true, "focusable": true, "enabled": true }
+            })
+        };
+        let screen = parse_dex_capture_to_raw_screen(&json!({
+            "screen_dimensions": { "width": 1080, "height": 2400 },
+            "nodes": [
+                field(json!(""), "Email", false),
+                field(Value::Null, "Phone", false),
+                field(json!("typed"), "Last name", false),
+                field(json!(""), "Password", true),
+            ]
+        }))
+        .expect("capture");
+        let texts: Vec<Option<&str>> = screen.elements.iter().map(|e| e.text.as_deref()).collect();
+        assert_eq!(
+            texts,
+            [Some("Email"), Some("Phone"), Some("typed"), Some("")]
+        );
     }
 
     #[test]
