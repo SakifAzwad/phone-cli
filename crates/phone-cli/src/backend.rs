@@ -24,7 +24,7 @@ use lusor_drivers::humanize::{
 use lusor_drivers::interact::{
     is_android_ime_element, is_chrome_or_ime_only_screen, run_guarded_host_swipe_catch,
     FillDispatch, Frame, InteractBackend, InteractElement, InteractEngine, InteractError, Point,
-    RawScreen, SnapshotScreen, Target,
+    RawScreen, ResolvedTarget, SnapshotScreen, Target,
 };
 use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
 use lusor_drivers::wda::{format_rect, WdaStatus};
@@ -6157,6 +6157,14 @@ pub fn execute_engine_tap<B: InteractBackend>(
     execute_engine_tap_with_humanize(engine, spec, false)
 }
 
+fn nav_bar_tap_warning(resolved: &ResolvedTarget) -> Option<String> {
+    let [nx, ny, nw, nh] = resolved.nav_bar_frame?;
+    Some(format!(
+        "tap point ({}, {}) falls inside the Android navigation bar ([{nx}, {ny}, {nw}, {nh}]); the system bar may absorb this tap. Scroll the target above the navigation bar and retry.",
+        resolved.point.x, resolved.point.y
+    ))
+}
+
 /// Runs `tap` on an [`InteractEngine`] with optional natural touch motion (`humanize`).
 ///
 /// # Errors
@@ -6179,12 +6187,16 @@ pub fn execute_engine_tap_with_humanize<B: InteractBackend>(
         let resolved = engine.tap(&spec.target).map_err(map_interact_error)?;
         (resolved, None)
     };
+    let warning = nav_bar_tap_warning(&resolved);
     let label = match &spec.target {
         Target::Ref { r#ref, .. } => resolved.r#ref.clone().unwrap_or_else(|| r#ref.clone()),
         Target::Coords(p) => format!("({}, {})", p.x, p.y),
         Target::Selector(sel) => format!("{} \"{}\"", sel.kind.as_str(), sel.value),
     };
-    let text = format!("ok: tapped {label}");
+    let mut text = format!("ok: tapped {label}");
+    if let Some(warn) = &warning {
+        let _ = write!(text, "\nwarning: {warn}");
+    }
     let mut payload = json!({
         "action": "tap",
         "x": resolved.point.x,
@@ -6198,6 +6210,9 @@ pub fn execute_engine_tap_with_humanize<B: InteractBackend>(
             payload["holdMs"] = json!(ms);
         }
         payload["holdApplied"] = json!(hold_applied);
+    }
+    if let Some(warn) = &warning {
+        payload["warning"] = json!(warn);
     }
     Ok(CommandOutput::ok(text, payload))
 }
@@ -6215,6 +6230,7 @@ pub fn execute_engine_long_tap<B: InteractBackend>(
     let resolved = engine
         .resolve_target(&spec.target)
         .map_err(map_interact_error)?;
+    let warning = nav_bar_tap_warning(&resolved);
     engine
         .swipe(resolved.point, resolved.point, spec.duration_ms)
         .map_err(map_interact_error)?;
@@ -6223,18 +6239,22 @@ pub fn execute_engine_long_tap<B: InteractBackend>(
         Target::Coords(p) => format!("({}, {})", p.x, p.y),
         Target::Selector(sel) => format!("{} \"{}\"", sel.kind.as_str(), sel.value),
     };
-    let text = format!("ok: long-tapped {label} ({}ms)", spec.duration_ms);
-    Ok(CommandOutput::ok(
-        text,
-        json!({
-            "action": "longTap",
-            "x": resolved.point.x,
-            "y": resolved.point.y,
-            "durationMs": spec.duration_ms,
-            "ref": resolved.r#ref,
-            "label": resolved.semantic_label,
-        }),
-    ))
+    let mut text = format!("ok: long-tapped {label} ({}ms)", spec.duration_ms);
+    if let Some(warn) = &warning {
+        let _ = write!(text, "\nwarning: {warn}");
+    }
+    let mut payload = json!({
+        "action": "longTap",
+        "x": resolved.point.x,
+        "y": resolved.point.y,
+        "durationMs": spec.duration_ms,
+        "ref": resolved.r#ref,
+        "label": resolved.semantic_label,
+    });
+    if let Some(warn) = &warning {
+        payload["warning"] = json!(warn);
+    }
+    Ok(CommandOutput::ok(text, payload))
 }
 
 /// Runs `type` (direct or targeted `fill`) on an [`InteractEngine`], optionally submitting with Enter.
