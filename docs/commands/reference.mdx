@@ -462,7 +462,7 @@ Options:
 - `--byok-model <name>`: Vision model name for BYOK OCR (required when `--ocr byok` is set).
 - `--max-frames <1..500>`: Maximum frames to analyze (default `60`).
 - `--fps <0.1..10.0>`: Keyframe extraction rate for standalone videos (default `1.0`).
-- `--loop-threshold <2..20>`: Minimum consecutive repetitions required to report a stall or cycle loop (default `3`).
+- `--loop-threshold <2..20>`: Minimum consecutive repetitions required to report a stall or cycle loop (default `3`). A stall is one screen for that many steps. A cycle is 2 to 4 screens in the same order that many times, however many steps each screen stays. Changes in the status bar, such as the clock, are ignored.
 - `--out <path>`: Write the rendered report atomically (`0600`) to `<path>`.
 - `--format <compact|markdown|json>`: Output format (global option; also supports `--json`).
 

@@ -8,10 +8,12 @@
 //! (`--ocr byok --byok-url <url> --byok-model <name>`). Makes zero network calls unless
 //! `--ocr byok` is explicitly enabled.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher as _};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -28,6 +30,7 @@ use crate::cli::{GlobalOptions, OutputFormat, WatchOcrMode, WatchSpec, WatchTran
 use crate::map::{check_safe_write_destination, sha256_digest, write_bytes_atomic};
 use crate::output::{encode_base64, CliError, CommandOutput};
 use crate::record::{RecordedStep, RecordingManifest, ToolResolution, RECORDING_SCHEMA_VERSION};
+use crate::vision::decode_png_rgba;
 
 /// Schema version emitted in [`WatchReport`].
 pub const WATCH_SCHEMA_VERSION: u32 = 1;
@@ -726,6 +729,8 @@ struct LoadedFrame {
     frame_rel: String,
     abs_path: PathBuf,
     frame_sha256: String,
+    /// Hash of the picture without the status bar, from [`picture_hash`].
+    picture: u64,
     app: Option<String>,
     title: Option<String>,
     screen_key: Option<String>,
@@ -1186,6 +1191,8 @@ fn load_recording_source(
         ));
     }
 
+    let status_bar_pct = if manifest.platform == "ios" { 7 } else { 5 };
+    let mut pictures = HashMap::new();
     let mut frames: Vec<LoadedFrame> = Vec::with_capacity(analyze_count);
     for (step, abs_path) in manifest
         .steps
@@ -1193,7 +1200,12 @@ fn load_recording_source(
         .zip(confined_frames)
         .take(analyze_count)
     {
-        frames.push(load_recorded_frame(step, abs_path)?);
+        frames.push(load_recorded_frame(
+            step,
+            abs_path,
+            status_bar_pct,
+            &mut pictures,
+        )?);
     }
 
     let platform = (!manifest.platform.trim().is_empty()).then_some(manifest.platform);
@@ -1207,7 +1219,12 @@ fn load_recording_source(
     })
 }
 
-fn load_recorded_frame(step: &RecordedStep, abs_path: PathBuf) -> Result<LoadedFrame, CliError> {
+fn load_recorded_frame(
+    step: &RecordedStep,
+    abs_path: PathBuf,
+    status_bar_pct: u32,
+    pictures: &mut HashMap<String, u64>,
+) -> Result<LoadedFrame, CliError> {
     let png_bytes = read_regular_file_bounded(&abs_path, MAX_FRAME_BYTES, "frame")?;
     if !png_bytes.starts_with(&PNG_MAGIC) {
         return Err(CliError::runtime(
@@ -1219,7 +1236,6 @@ fn load_recorded_frame(step: &RecordedStep, abs_path: PathBuf) -> Result<LoadedF
         ));
     }
     let actual_sha = sha256_hex_lower(&png_bytes);
-    drop(png_bytes);
     if !step.frame_sha256.trim().is_empty()
         && !step.frame_sha256.trim().eq_ignore_ascii_case(&actual_sha)
     {
@@ -1232,12 +1248,15 @@ fn load_recorded_frame(step: &RecordedStep, abs_path: PathBuf) -> Result<LoadedF
         ));
     }
 
+    let picture = picture_hash(&png_bytes, &actual_sha, status_bar_pct, pictures);
+
     Ok(LoadedFrame {
         step: step.step,
         elapsed_ms: step.elapsed_ms,
         frame_rel: step.frame_path.clone(),
         abs_path,
         frame_sha256: actual_sha,
+        picture,
         app: (!step.app.trim().is_empty()).then(|| step.app.clone()),
         title: (!step.title.trim().is_empty()).then(|| step.title.clone()),
         screen_key: (!step.screen_key.trim().is_empty()).then(|| step.screen_key.clone()),
@@ -1309,6 +1328,7 @@ fn load_video_source(
         ));
     }
 
+    let mut pictures = HashMap::new();
     let mut frames: Vec<LoadedFrame> = Vec::with_capacity(frame_files.len());
     for (idx, frame_abs) in frame_files.into_iter().enumerate() {
         let step_num = idx + 1;
@@ -1320,7 +1340,7 @@ fn load_video_source(
             ));
         }
         let frame_sha256 = sha256_hex_lower(&png_bytes);
-        drop(png_bytes);
+        let picture = picture_hash(&png_bytes, &frame_sha256, 5, &mut pictures);
         #[allow(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -1333,6 +1353,7 @@ fn load_video_source(
             frame_rel: format!("frame-{step_num:04}.png"),
             abs_path: frame_abs,
             frame_sha256,
+            picture,
             app: None,
             title: None,
             screen_key: None,
@@ -1640,61 +1661,102 @@ pub struct LoopStateItem {
     pub title: Option<String>,
 }
 
-/// Detects consecutive `stall` loops (period 1) and alternating `cycle` loops (period `2..=4`)
-/// repeating at least `loop_threshold` times.
+/// A screen and the steps it stayed on, as indexes into the analyzed items.
+#[derive(Clone, Copy)]
+struct Visit<'a> {
+    screen: &'a str,
+    first: usize,
+    last: usize,
+}
+
+/// Joins neighbors on the same screen into one visit.
+fn join_visits<'a>(visits: impl Iterator<Item = Visit<'a>>) -> Vec<Visit<'a>> {
+    let mut joined: Vec<Visit<'a>> = Vec::new();
+    for visit in visits {
+        match joined.last_mut() {
+            Some(prev) if prev.screen == visit.screen => prev.last = visit.last,
+            _ => joined.push(visit),
+        }
+    }
+    joined
+}
+
+/// Finds a cycle that starts at the first item. Returns its first round, its repetitions and its
+/// last item.
+///
+/// A screen may stay for any number of steps, because a recording runs on a timer. A screen caught
+/// in a single step may also be one that was still opening, so the cycle is searched both with and
+/// without those, and the one that covers more steps is returned.
+fn cycle_at_start(items: &[LoopStateItem], threshold: usize) -> Option<(Vec<usize>, usize, usize)> {
+    let all = join_visits(items.iter().enumerate().map(|(idx, item)| Visit {
+        screen: &item.signature,
+        first: idx,
+        last: idx,
+    }));
+    let lasts = |visit: &Visit<'_>| visit.last > visit.first;
+    let settled = if all.first().is_some_and(lasts) {
+        join_visits(all.iter().copied().filter(lasts))
+    } else {
+        Vec::new()
+    };
+    let mut best: Option<(Vec<usize>, usize, usize)> = None;
+    for visits in [all, settled] {
+        let order: Vec<&str> = visits.iter().map(|visit| visit.screen).collect();
+        for period in 2..=MAX_CYCLE_PERIOD {
+            let repetitions = count_period_repetitions(&order, 0, period);
+            if repetitions < threshold {
+                continue;
+            }
+            let end = visits[period * repetitions - 1].last;
+            if best.as_ref().is_none_or(|(_, _, best_end)| end > *best_end) {
+                let round = visits[..period].iter().map(|visit| visit.first).collect();
+                best = Some((round, repetitions, end));
+            }
+            break;
+        }
+    }
+    best
+}
+
+/// Detects `stall` loops (one screen for at least `loop_threshold` steps) and `cycle` loops (2 to 4
+/// screens in the same order at least `loop_threshold` times).
 #[must_use]
 pub fn detect_loops(items: &[LoopStateItem], loop_threshold: usize) -> Vec<DetectedLoop> {
     let threshold = loop_threshold.max(MIN_WATCH_LOOP_THRESHOLD);
-    let sigs: Vec<&str> = items.iter().map(|i| i.signature.as_str()).collect();
     let mut loops: Vec<DetectedLoop> = Vec::new();
-    let mut idx = 0usize;
+    let mut at = 0usize;
 
-    while idx < items.len() {
-        let mut matched: Option<(LoopKind, usize, usize)> = None;
-
-        let stall_reps = count_period_repetitions(&sigs, idx, 1);
-        if stall_reps >= threshold {
-            matched = Some((LoopKind::Stall, 1, stall_reps));
-        } else {
-            for period in 2..=MAX_CYCLE_PERIOD {
-                let reps = count_period_repetitions(&sigs, idx, period);
-                if reps >= threshold {
-                    matched = Some((LoopKind::Cycle, period, reps));
-                    break;
-                }
+    while at < items.len() {
+        let rest = &items[at..];
+        let opens_visit = at == 0 || items[at - 1].signature != rest[0].signature;
+        let cycle = opens_visit
+            .then(|| cycle_at_start(rest, threshold))
+            .flatten();
+        let same = rest
+            .iter()
+            .take_while(|item| item.signature == rest[0].signature)
+            .count();
+        let (kind, round, repetitions, end) = match cycle {
+            Some((round, repetitions, end)) => (LoopKind::Cycle, round, repetitions, end),
+            None if same >= threshold => (LoopKind::Stall, vec![0], same, same - 1),
+            None => {
+                at += 1;
+                continue;
             }
-        }
+        };
 
-        if let Some((kind, period, repetitions)) = matched {
-            let span = period * repetitions;
-            let end_idx = idx + span - 1;
-            let start_step = items[idx].step;
-            let end_step = items[end_idx].step;
-            let states: Vec<String> = items[idx..idx + period]
-                .iter()
-                .map(|it| it.state_id.clone())
-                .collect();
-            let summary = build_loop_summary(
-                kind,
-                period,
-                repetitions,
-                start_step,
-                end_step,
-                &items[idx..idx + period],
-            );
-            loops.push(DetectedLoop {
-                kind,
-                period,
-                start_step,
-                end_step,
-                repetitions,
-                states,
-                summary,
-            });
-            idx += span;
-        } else {
-            idx += 1;
-        }
+        let (period, start_step, end_step) = (round.len(), rest[0].step, rest[end].step);
+        let motif: Vec<&LoopStateItem> = round.into_iter().map(|idx| &rest[idx]).collect();
+        loops.push(DetectedLoop {
+            kind,
+            period,
+            start_step,
+            end_step,
+            repetitions,
+            states: motif.iter().map(|item| item.state_id.clone()).collect(),
+            summary: build_loop_summary(kind, period, repetitions, start_step, end_step, &motif),
+        });
+        at += end + 1;
     }
 
     loops
@@ -1744,7 +1806,7 @@ fn build_loop_summary(
     repetitions: usize,
     start_step: usize,
     end_step: usize,
-    motif_items: &[LoopStateItem],
+    motif_items: &[&LoopStateItem],
 ) -> String {
     match kind {
         LoopKind::Stall => {
@@ -1779,14 +1841,42 @@ fn build_loop_summary(
     }
 }
 
+/// Hash of a frame without its status bar, because the clock or a network icon changes there while
+/// the screen stays the same. The bar is the top `status_bar_pct` percent of the longer side.
+///
+/// `known` holds earlier frames, so a repeated one is not decoded again. A frame that can't be
+/// decoded only equals itself.
+fn picture_hash(
+    png_bytes: &[u8],
+    frame_sha256: &str,
+    status_bar_pct: u32,
+    known: &mut HashMap<String, u64>,
+) -> u64 {
+    if let Some(hash) = known.get(frame_sha256) {
+        return *hash;
+    }
+    let mut hasher = DefaultHasher::new();
+    if let Ok(img) = decode_png_rgba(png_bytes) {
+        let width = img.width as usize;
+        let bar = width.max(img.height as usize) * status_bar_pct as usize / 100;
+        let start = (bar * width * 4).min(img.pixels.len());
+        (img.width, &img.pixels[start..]).hash(&mut hasher);
+    } else {
+        frame_sha256.hash(&mut hasher);
+    }
+    let hash = hasher.finish();
+    known.insert(frame_sha256.to_string(), hash);
+    hash
+}
+
 fn frame_state_signature(source_kind: WatchSourceKind, frame: &LoadedFrame) -> (String, String) {
     let short_sha = &frame.frame_sha256[..frame.frame_sha256.len().min(12)];
     match (source_kind, frame.screen_key.as_deref()) {
         (WatchSourceKind::Recording, Some(key)) if !key.trim().is_empty() => (
-            format!("{key}:{}", frame.frame_sha256),
+            format!("{key}:{:016x}", frame.picture),
             format!("{key}#{short_sha}"),
         ),
-        _ => (frame.frame_sha256.clone(), short_sha.to_string()),
+        _ => (format!("{:016x}", frame.picture), short_sha.to_string()),
     }
 }
 

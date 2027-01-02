@@ -11551,6 +11551,106 @@ fn watch_detects_stalls_2_step_3_step_and_4_step_cycles_without_spurious_matches
     assert!(detect_loops(&make_items(&["A", "B", "A", "B"]), 3).is_empty());
 }
 
+#[test]
+fn watch_finds_cycles_when_screens_last_several_steps() {
+    use crate::watch::{detect_loops, LoopKind, LoopStateItem};
+
+    // One letter per step. Spaces only separate the visits.
+    let loops = |steps: &str| {
+        let items: Vec<LoopStateItem> = steps
+            .split_whitespace()
+            .flat_map(str::chars)
+            .enumerate()
+            .map(|(idx, screen)| LoopStateItem {
+                step: idx + 1,
+                signature: screen.to_string(),
+                state_id: screen.to_string(),
+                title: None,
+            })
+            .collect();
+        detect_loops(&items, 3)
+            .into_iter()
+            .map(|l| {
+                let states = l.states.concat();
+                (l.kind, states, l.repetitions, l.start_step, l.end_step)
+            })
+            .collect::<Vec<_>>()
+    };
+    let cycle = |states: &str, repetitions, start, end| {
+        vec![(LoopKind::Cycle, states.to_string(), repetitions, start, end)]
+    };
+
+    assert_eq!(
+        loops("AAA BBB AAA BBB AAA BBB"),
+        cycle("AB", 3, 1, 18),
+        "one cycle, not six stalls"
+    );
+    assert_eq!(loops("AAAA BB AAA BBBBB AA BB"), cycle("AB", 3, 1, 18));
+    assert_eq!(loops("AA B AA B AA B"), cycle("AB", 3, 1, 9));
+    assert_eq!(
+        loops("AAA BB C AAA BB C AAA BB C"),
+        cycle("ABC", 3, 1, 18),
+        "a screen that lasts one step is part of the cycle when it always comes back"
+    );
+    // Seen on a Galaxy A33: "o" is a screen caught while it was still opening.
+    assert_eq!(
+        loops("o SSS DDDD o SSSS DDDD o SSS o DDDD"),
+        cycle("SD", 3, 2, 26)
+    );
+
+    assert_eq!(loops("AAA BBB AAA BBB").len(), 4, "twice is not a cycle");
+    assert!(loops("AA BB CC AA DD BB CC EE DD AA").is_empty());
+}
+
+#[test]
+fn watch_ignores_changes_in_the_status_bar_only() {
+    use crate::cli::{WatchOcrMode, WatchTranscribeMode};
+    use crate::vision::{encode_png_rgba, RgbaImage};
+    use crate::watch::execute_watch;
+
+    // A 20x200 screen whose status bar is the top 10 rows.
+    let png = |changed_row: Option<usize>| {
+        let mut pixels = vec![255u8; 20 * 200 * 4];
+        if let Some(row) = changed_row {
+            pixels[row * 20 * 4] = 0;
+        }
+        encode_png_rgba(&RgbaImage {
+            width: 20,
+            height: 200,
+            pixels,
+        })
+        .expect("encode png")
+    };
+    let watch = |changed_row: usize| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rec = tmp.path().join("rec");
+        let mut manifest = write_test_recording_dir(&rec, &[("Home", "k_home", 1); 4], None);
+        for (idx, step) in manifest.steps.iter_mut().enumerate() {
+            let bytes = png((idx >= 2).then_some(changed_row));
+            step.frame_sha256 = watch_sha256_hex(&bytes);
+            std::fs::write(rec.join(&step.frame_path), &bytes).expect("write png");
+        }
+        let encoded = serde_json::to_string(&manifest).expect("encode manifest");
+        std::fs::write(rec.join("steps.json"), encoded).expect("write steps.json");
+
+        let mut cfg = base_watch_config(rec);
+        cfg.ocr = WatchOcrMode::None;
+        cfg.transcribe = WatchTranscribeMode::None;
+        cfg.loop_threshold = 4;
+        let report = execute_watch(&cfg, OutputFormat::Compact, false)
+            .expect("watch")
+            .report;
+        (
+            report.unique_frames,
+            report.scene_changes,
+            report.loops.len(),
+        )
+    };
+
+    assert_eq!(watch(9), (2, 0, 1), "the clock changed");
+    assert_eq!(watch(10), (2, 1, 0), "the screen changed");
+}
+
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
