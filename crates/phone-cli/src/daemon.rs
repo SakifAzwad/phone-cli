@@ -13,7 +13,7 @@
 //! - Refuses untrusted per-call binary path overrides (`x86simBin`, `adbBin`, `androidDex`, ...)
 //!   and enforces per-device TTL leases (`phone lease`) before touching any warm device handle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -40,6 +40,7 @@ use lusor_format::Platform;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::android_dex::{AndroidDexClient, AndroidDexError, DexLineTransport};
 use crate::backend::{
     active_screen_size, attach_snapshot_screenshot, execute_engine_long_tap, execute_engine_open,
     execute_engine_press, finalize_screenshot_output, format_snapshot_output, map_interact_error,
@@ -85,6 +86,12 @@ const MAX_CONCURRENT_CLIENTS: usize = 16;
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Reply timeout of a shared helper call that sets none itself (the helper's own default).
+const SHARED_DEX_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const SHARED_DEX_CONNECT_ATTEMPTS: u32 = 5;
+const SHARED_DEX_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Error code of a shared helper call that never reached the phone.
+const DEX_NOT_SENT: &str = "dex_not_sent";
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -119,6 +126,20 @@ pub(crate) trait WarmDeviceBackend: InteractBackend {
     /// Returns `true` when the resident Android Helper DEX bridge is warm on this device.
     fn android_dex_warm(&mut self) -> bool {
         false
+    }
+
+    /// Runs one call on the resident Android Helper DEX bridge for a process that shares it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AndroidDexError`] when this device has no helper or the call fails.
+    fn android_dex_call(
+        &mut self,
+        _op: &str,
+        _args: Option<Value>,
+        _timeout: Duration,
+    ) -> Result<(u64, Value), AndroidDexError> {
+        Err(AndroidDexError::NotStaged)
     }
 
     /// Optional native desktop scroll-wheel dispatch (returns `None` on touch mobile backends).
@@ -1037,6 +1058,13 @@ enum DaemonOpWire {
         target: String,
     },
     Screenshot,
+    /// One Android Helper DEX call from a process that shares the daemon's helper connection.
+    DexCall {
+        dex_op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<Value>,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1306,6 +1334,7 @@ struct DaemonSharedState {
     shutdown_requested: AtomicBool,
     last_activity_ms: AtomicU64,
     sessions: Mutex<HashMap<String, WarmSessionHandle>>,
+    opening: Mutex<HashSet<String>>,
     meta: Mutex<HashMap<String, WarmSessionMeta>>,
 }
 
@@ -1653,6 +1682,7 @@ fn serve_daemon_inner(
         shutdown_requested: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(0),
         sessions: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
         meta: Mutex::new(HashMap::new()),
     });
 
@@ -1781,6 +1811,7 @@ fn serve_daemon_inner(
         shutdown_requested: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(0),
         sessions: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
         meta: Mutex::new(HashMap::new()),
     });
 
@@ -2743,6 +2774,43 @@ fn resolve_warm_target_bounded(
     }
 }
 
+/// Marks a session as being opened, so that a second request waits for it.
+struct OpeningGuard<'a> {
+    state: &'a DaemonSharedState,
+    session_key: String,
+}
+
+impl<'a> OpeningGuard<'a> {
+    fn wait(
+        state: &'a DaemonSharedState,
+        session_key: &str,
+        deadline: Instant,
+    ) -> Result<Self, CliError> {
+        loop {
+            let added = state
+                .opening
+                .lock()
+                .is_ok_and(|mut opening| opening.insert(session_key.to_string()));
+            if added {
+                return Ok(Self {
+                    state,
+                    session_key: session_key.to_string(),
+                });
+            }
+            let _ = remaining_before(deadline)?;
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut opening) = self.state.opening.lock() {
+            opening.remove(&self.session_key);
+        }
+    }
+}
+
 fn acquire_or_open_warm_session(
     state: &Arc<DaemonSharedState>,
     global: &GlobalOptions,
@@ -2756,6 +2824,7 @@ fn acquire_or_open_warm_session(
     }
 
     let _ = remaining_before(deadline)?;
+    let mut _opening = None;
     if let Some(resolver) = &state.resolver {
         let (platform, device_id, resolved_endpoint) =
             resolve_warm_target_bounded(resolver, global, deadline)?;
@@ -2765,16 +2834,22 @@ fn acquire_or_open_warm_session(
             .session
             .clone()
             .unwrap_or_else(|| default_session_key(false, platform, &device_id));
-        if let Ok(sessions) = state.sessions.lock() {
-            if let Some(existing) = sessions.get(&session_key) {
-                if existing.device == device_id
-                    && existing.platform == platform
-                    && existing.endpoint_key == expected_endpoint_key
-                    && existing.endpoint == want_endpoint
-                {
-                    return Ok(existing.tx.clone());
-                }
-            }
+        let find_open = || {
+            let sessions = state.sessions.lock().ok()?;
+            let existing = sessions.get(&session_key)?;
+            (existing.device == device_id
+                && existing.platform == platform
+                && existing.endpoint_key == expected_endpoint_key
+                && existing.endpoint == want_endpoint)
+                .then(|| existing.tx.clone())
+        };
+        if let Some(tx) = find_open() {
+            return Ok(tx);
+        }
+        // Two requests that open the same phone at once would block each other's helper.
+        _opening = Some(OpeningGuard::wait(state, &session_key, deadline)?);
+        if let Some(tx) = find_open() {
+            return Ok(tx);
         }
     }
 
@@ -2925,6 +3000,28 @@ fn run_warm_session_actor(
                 "timeout",
                 "request deadline expired before warm daemon execution started",
             )));
+            continue;
+        }
+
+        // The caller has its own refs, so this leaves the session's snapshot and lock alone.
+        if let DaemonOpWire::DexCall {
+            dex_op,
+            args,
+            timeout_ms,
+        } = msg.op
+        {
+            let result = crate::lease::enforce_default_device_lease_bounded(
+                &session.device,
+                &msg.global,
+                msg.deadline,
+            )
+            .and_then(|()| {
+                let timeout = Duration::from_millis(timeout_ms)
+                    .min(msg.deadline.saturating_duration_since(Instant::now()));
+                execute_shared_dex_call(&mut session, &dex_op, args, timeout)
+            });
+            state.record_session_meta(&mut session);
+            let _ = msg.reply.send(result);
             continue;
         }
 
@@ -3215,6 +3312,42 @@ fn execute_warm_snapshot_or_read(
     Ok(resp)
 }
 
+fn execute_shared_dex_call(
+    session: &mut WarmSession,
+    op: &str,
+    args: Option<Value>,
+    timeout: Duration,
+) -> Result<DaemonResponseWire, CliError> {
+    if op == "shutdown" {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "a shared android-dex connection cannot be shut down by one of its users",
+        ));
+    }
+    let reply = match session
+        .engine
+        .backend_mut()
+        .inner
+        .android_dex_call(op, args, timeout)
+    {
+        Ok((seq, data)) => json!({ "ok": true, "seq": seq, "data": data }),
+        Err(AndroidDexError::Remote {
+            message, details, ..
+        }) => json!({ "ok": false, "error": message, "details": details }),
+        Err(err) => {
+            let code = if err.should_fallback_to_adb_for_mutation() {
+                DEX_NOT_SENT
+            } else {
+                "dex_error"
+            };
+            return Err(CliError::runtime(code, err.to_string()));
+        }
+    };
+    Ok(DaemonResponseWire::from_output(CommandOutput::ok(
+        "", reply,
+    )))
+}
+
 fn record_warm_action(session: &mut WarmSession, op: &DaemonOpWire) {
     let action = match op {
         DaemonOpWire::Tap { .. } => Some("tap"),
@@ -3232,6 +3365,7 @@ fn record_warm_action(session: &mut WarmSession, op: &DaemonOpWire) {
         | DaemonOpWire::Shutdown
         | DaemonOpWire::Snapshot { .. }
         | DaemonOpWire::Read { .. }
+        | DaemonOpWire::DexCall { .. }
         | DaemonOpWire::Screenshot => None,
     };
     if let Some(action) = action {
@@ -3490,9 +3624,13 @@ fn execute_op_on_warm_session(
                 error: None,
             })
         }
-        DaemonOpWire::Ping | DaemonOpWire::Status | DaemonOpWire::Shutdown => Err(
-            CliError::runtime("daemon_error", "control op reached device dispatcher"),
-        ),
+        DaemonOpWire::Ping
+        | DaemonOpWire::Status
+        | DaemonOpWire::Shutdown
+        | DaemonOpWire::DexCall { .. } => Err(CliError::runtime(
+            "daemon_error",
+            "control op reached device dispatcher",
+        )),
     }
 }
 
@@ -3957,6 +4095,126 @@ pub(crate) fn resolve_active_daemon_socket(
     }
 
     Ok(Some(sock_path))
+}
+
+/// Lets a process that runs outside the daemon (`phone live`, `phone record`, `phone walk`) use the
+/// daemon's Android Helper DEX connection instead of its own.
+///
+/// Android accepts one `UiAutomation` client at a time. With two connections, one side fails with
+/// `uiautomator dump failed: exit 137`.
+#[derive(Clone)]
+pub(crate) struct DaemonDexShare {
+    sock_path: PathBuf,
+    serial: String,
+    wire_global: DaemonGlobalWire,
+    start_daemon: bool,
+}
+
+impl DaemonDexShare {
+    /// Returns `None` when the daemon is turned off (`PHONE_CLI_DAEMON=0`), no helper is staged, or
+    /// `direct_adb` is set. With `start_daemon`, a daemon that is not running is started.
+    pub(crate) fn new(
+        global: &GlobalOptions,
+        serial: &str,
+        direct_adb: bool,
+        start_daemon: bool,
+    ) -> Option<Self> {
+        let turned_off = !global.daemon && daemon_env_opt_in() == Some(false);
+        if turned_off || direct_adb || global.x86sim_bin.is_some() {
+            return None;
+        }
+        crate::android_dex::discover_android_dex_path()?;
+        let mut wire_global = DaemonGlobalWire::from_global(global).ok()?;
+        wire_global.device = Some(serial.to_string());
+        wire_global.platform = Some(TargetPlatform::Android);
+        Some(Self {
+            sock_path: resolve_daemon_socket_path(global.daemon_sock.as_deref()).ok()?,
+            serial: serial.to_string(),
+            wire_global,
+            start_daemon,
+        })
+    }
+
+    /// Connects through the daemon. Returns `None` when there is no daemon that can share its helper.
+    pub(crate) fn connect(&self) -> Option<AndroidDexClient> {
+        if !self.start_daemon {
+            probe_daemon_status(&self.sock_path)?;
+        }
+        let mut client =
+            AndroidDexClient::from_transport(self.serial.clone(), Box::new(self.clone()));
+        for attempt in 0..SHARED_DEX_CONNECT_ATTEMPTS {
+            if attempt > 0 {
+                // A command that started before the daemon may still be reading the screen.
+                thread::sleep(SHARED_DEX_RETRY_DELAY);
+            }
+            // Only a read shows whether the helper really got hold of the phone's screen reader.
+            match client.snapshot() {
+                Ok(_) => return Some(client),
+                Err(AndroidDexError::LaunchFailed(_) | AndroidDexError::Remote { .. }) => {}
+                Err(_) => return None,
+            }
+        }
+        client.ping().ok().map(|_| client)
+    }
+}
+
+impl DexLineTransport for DaemonDexShare {
+    fn roundtrip(&mut self, request_line: &str) -> Result<String, AndroidDexError> {
+        self.roundtrip_with_timeout(request_line, SHARED_DEX_CALL_TIMEOUT)
+    }
+
+    fn roundtrip_with_timeout(
+        &mut self,
+        request_line: &str,
+        timeout: Duration,
+    ) -> Result<String, AndroidDexError> {
+        let mut call: Value = serde_json::from_str(request_line)
+            .map_err(|err| AndroidDexError::InvalidInput(err.to_string()))?;
+        let req = DaemonRequestWire {
+            token: None,
+            global: self.wire_global.clone(),
+            command: DaemonOpWire::DexCall {
+                dex_op: call["op"].as_str().unwrap_or_default().to_string(),
+                args: call.get_mut("args").map(Value::take),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            },
+        };
+        let mut sent = send_daemon_request(&self.sock_path, req.clone());
+        // The daemon is not there yet, or it stopped while it was idle.
+        if matches!(&sent, Err(err) if err.code == "daemon_unavailable")
+            && self.start_daemon
+            && spawn_detached_daemon_process(
+                &self.sock_path,
+                DEFAULT_DAEMON_IDLE_SECS,
+                false,
+                false,
+            )
+            .is_ok()
+        {
+            sent = send_daemon_request(&self.sock_path, req);
+        }
+        let resp = sent.map_err(|err| match err.code.as_str() {
+            DEX_NOT_SENT => AndroidDexError::LaunchFailed(err.message),
+            "daemon_unavailable" | "bad_request" => AndroidDexError::PreDispatch(err.message),
+            "device_leased" => AndroidDexError::Remote {
+                op: call["op"].as_str().unwrap_or_default().to_string(),
+                message: err.message,
+                details: None,
+            },
+            _ => AndroidDexError::Timeout(err.message),
+        })?;
+        let mut reply = resp.json.unwrap_or_else(|| json!({}));
+        reply["id"] = call["id"].take();
+        Ok(reply.to_string())
+    }
+
+    fn transport_label(&self) -> &'static str {
+        "daemon"
+    }
+
+    fn is_alive(&mut self) -> bool {
+        true
+    }
 }
 
 /// Client for capturing full `SnapshotScreen` values step-by-step from an active warm daemon
