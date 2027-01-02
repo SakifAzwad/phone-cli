@@ -2,6 +2,25 @@
 
 Full release notes are on [GitHub Releases](https://github.com/lusor-ai/phone-cli/releases).
 
+## 0.7.12 (2027-01-02)
+
+### Added
+
+- **Sanitized Android Google Calendar app map.** Added a verified real-device Android Google Calendar app map (`app_maps/android-google-calendar/app-map.json`, 9 screens, 15 edges) for offline navigation and map workflows ([#199](https://github.com/lusor-ai/phone-cli/pull/199) by [@riyatomer302-bool](https://github.com/riyatomer302-bool)).
+- **Android Helper DEX clickable inline links and `await_focus` tap reporting.** Rebuilt the bundled MIT `android-engine/classes.dex` helper from `main` to expose clickable inline `ClickableSpan` text links as tappable nodes with bounded per-capture read caps ([lusor-ai/lusor#450](https://github.com/lusor-ai/lusor/pull/450) by [@Leisiya](https://github.com/Leisiya)) and report opt-in `await_focus` input focus results on `phone type --verify` taps ([lusor-ai/lusor#494](https://github.com/lusor-ai/lusor/pull/494) by [@xieweizhi](https://github.com/xieweizhi)).
+
+### Fixed
+
+- **iOS 27 accessibility trait decoding.** Decoded language-independent `ATTR_TRAITS` bitmasks in `lusor-ios-native` (`axstate.rs`) instead of relying only on English `ATTR_ROLE_DESC` labels or hardcoded view names, so Google Maps search inputs and non-English iOS 27 controls classify accurately instead of falling back to `StaticText` ([#194](https://github.com/lusor-ai/phone-cli/pull/194) by [@ningxzx](https://github.com/ningxzx), fixes [#172](https://github.com/lusor-ai/phone-cli/issues/172), Reported by [@AliasgarVepari](https://github.com/AliasgarVepari)).
+- **Shared Android Helper DEX for `phone live`, `phone record`, and `phone walk`.** Routed `phone live` and `phone record` Android Helper DEX calls through the warm local daemon (with serialized first-open locking) and let `phone walk` share a running daemon helper so concurrent CLI and MCP commands no longer collide on Android's single `UiAutomation` client (`exit 137`) ([#205](https://github.com/lusor-ai/phone-cli/pull/205) by [@SakifAzwad](https://github.com/SakifAzwad), fixes [#204](https://github.com/lusor-ai/phone-cli/issues/204)).
+- **Accurate `phone snapshot --diff` refs on scrolled lists.** Used unique IDs and unique labels as landmarks and matched repeated row controls by nearest non-container neighbor motion so recycled Android list rows no longer mis-pair refs or scroll offsets across scrolls ([#198](https://github.com/lusor-ai/phone-cli/pull/198) by [@SakifAzwad](https://github.com/SakifAzwad), fixes [#197](https://github.com/lusor-ai/phone-cli/issues/197)).
+- **Cached scroll container reuse across consecutive scrolls.** Preserved the last observed scroll container across consecutive `phone scroll` calls with zero extra UI tree reads until a non-scroll action, screen rotation, or newer snapshot runs, while keeping snapshot ref invalidation intact (fixes [#201](https://github.com/lusor-ai/phone-cli/issues/201), Reported by [@dilberx](https://github.com/dilberx)).
+- **Stale ref rejection when a row's identifying time changes.** Invalidated cross-turn snapshot refs when a time token on the same line or row/card as the target changed, while still allowing unrelated status-bar clocks, separate-line countdowns, and full-screen timers ([#196](https://github.com/lusor-ai/phone-cli/pull/196) by [@DarshaK1Just](https://github.com/DarshaK1Just)).
+- **Android expanded bottom-sheet occlusion and iOS list-row occlusion.** Marked controls behind clickable Android `bottom_sheet` / `*_bottom_sheet` overlays as occluded even when the sheet spans most of the screen ([#203](https://github.com/lusor-ai/phone-cli/pull/203) by [@mountainmoon](https://github.com/mountainmoon), refs [#120](https://github.com/lusor-ai/phone-cli/issues/120)), and stopped iOS `Cell` / `UITableViewCell` / `UICollectionViewCell` rows from marking earlier sibling controls as occluded ([lusor-ai/lusor#546](https://github.com/lusor-ai/lusor/pull/546) by [@rohitsux](https://github.com/rohitsux)).
+- **Ellipsis and three-dot selector matching.** Folded Unicode horizontal ellipsis (`U+2026`) and `...` together in `--text` and `--desc` selector matching while keeping exact comparisons exact ([#202](https://github.com/lusor-ai/phone-cli/pull/202) by [@aayush-arya](https://github.com/aayush-arya)).
+- **Control-character escaping in formatted class names and resource IDs.** Escaped C0, DEL, C1, `U+2028`, `U+2029`, and `"` in formatted class names and `resource_id` values in `lusor-format` so malformed accessibility metadata cannot break compact snapshot output ([lusor-ai/lusor#531](https://github.com/lusor-ai/lusor/pull/531) by [@AlexAlves87](https://github.com/AlexAlves87)).
+- **Relative `PHONE_CLI_CACHE_DIR` launcher resolution.** Resolved `PHONE_CLI_CACHE_DIR` to an absolute path in `bin/phone.js` so relative cache directories such as `PHONE_CLI_CACHE_DIR=.` launch the cached binary directly instead of failing with `ENOENT` ([#206](https://github.com/lusor-ai/phone-cli/pull/206) by [@armaansharmaa](https://github.com/armaansharmaa)).
+
 ## 0.7.11 (2027-01-02)
 
 ### Added

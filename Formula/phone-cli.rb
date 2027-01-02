@@ -1,7 +1,7 @@
 class PhoneCli < Formula
   desc "Unified zero-LLM-key CLI and MCP server for iPhone and Android"
   homepage "https://github.com/lusor-ai/phone-cli"
-  version "0.7.11"
+  version "0.7.12"
   license "MIT"
 
   on_macos do

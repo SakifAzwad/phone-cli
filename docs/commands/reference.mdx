@@ -1,13 +1,13 @@
 ---
 title: "Command reference"
-description: "Complete CLI reference for phone-cli covering global options, all 28 flat commands in v0.7.11, output formats, local hybrid vision, device leases, warm daemon, selectors, and key names."
+description: "Complete CLI reference for phone-cli covering global options, all 28 flat commands in v0.7.12, output formats, local hybrid vision, device leases, warm daemon, selectors, and key names."
 ---
 
 Every command can be invoked as `phone` or `phone-cli`. Global options are accepted anywhere on the command line, before or after the command name.
 
-## Included in `v0.7.11`
+## Included in `v0.7.12`
 
-`phone-cli` `v0.7.11` on [github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) ships all 28 flat CLI commands (including `swipe-catch` and top-level `claim` and `release`), `--format <compact|markdown|json>` (alias `md`), 4 embedded skill files (`SKILL.md`, `onboarding.md`, `install.md`, and `setup-prompt.md`), and 16 MCP tools returned by `tools/list` (17 accepted tool names including the backward-compatible `phone_cdp` alias) over both stdio and loopback Streamable HTTP:
+`phone-cli` `v0.7.12` on [github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) ships all 28 flat CLI commands (including `swipe-catch` and top-level `claim` and `release`), `--format <compact|markdown|json>` (alias `md`), 4 embedded skill files (`SKILL.md`, `onboarding.md`, `install.md`, and `setup-prompt.md`), and 16 MCP tools returned by `tools/list` (17 accepted tool names including the backward-compatible `phone_cdp` alias) over both stdio and loopback Streamable HTTP:
 
 - **Core control, screen reading, and opt-in local hybrid vision.** `devices` (`rename`, `unname`, `wifi`, preserved `simctl` `deviceTypeIdentifier`), `doctor`, `snapshot`/`tree` (`-i`, `--diff`, `--read tree|hybrid`, `--som`, `--som-out`, `--screenshot`, `--base64`), `read` (Markdown output by default), `tap`, `type`, `swipe`, `swipe-catch`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, and `setup vision` (alias `vision <setup|status>`).
 - **Tier 3 native macOS desktop control.** `--platform macos` (aliases `mac` and `desktop`, or `-d macos`) drives local macOS apps through Apple's `AXUIElement`, `CGEvent`, and `/usr/sbin/screencapture` APIs with generational `{ ref, seq }` refs, main-display `--som` overlays, and modifier key chords. Requires macOS Accessibility permission (and Screen Recording permission for screenshots or `--som`), is local-only (rejects `--cloud` and mobile transport flags), and requires Bearer auth over Streamable HTTP MCP.
