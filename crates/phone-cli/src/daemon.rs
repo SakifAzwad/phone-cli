@@ -3435,11 +3435,13 @@ fn execute_op_on_warm_session(
                 );
                 return Ok(DaemonResponseWire::from_output(out));
             }
-            let out = crate::backend::execute_engine_scroll_with_humanize(
+            let out = crate::backend::execute_engine_scroll_with_fallback(
                 &mut session.engine,
                 dir,
                 amount,
                 global.effective_humanize(),
+                session.last_observed.as_ref(),
+                session.actions_since_observed.as_deref(),
             )?;
             Ok(DaemonResponseWire::from_output(out))
         }

@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 
 use crate::backend::{
     adb_open_url_args, execute_engine_open, execute_engine_press, execute_engine_scroll,
-    execute_engine_snapshot, execute_engine_snapshot_with_format, execute_engine_swipe,
-    execute_engine_tap, execute_engine_type, is_url_target, map_interact_error, resolve_app_target,
+    execute_engine_scroll_with_fallback, execute_engine_snapshot,
+    execute_engine_snapshot_with_format, execute_engine_swipe, execute_engine_tap,
+    execute_engine_type, is_url_target, map_interact_error, resolve_app_target,
     scroll_points_for_direction, single_quote_sh, swipe_points_for_direction,
     sync_session_after_turn,
 };
@@ -1549,6 +1550,358 @@ fn scroll_up_starts_inside_cached_list_below_a_fixed_header() {
     assert!(start.y >= 672 && end.y <= 2336);
     assert_eq!(out.json["start"]["y"], json!(672));
     assert_eq!(out.json["scroll_container"], json!([0, 672, 1080, 1665]));
+}
+
+#[test]
+fn consecutive_scroll_reuses_persisted_container_while_keeping_refs_stale() {
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().expect("tempdir");
+    let snapshot = header_over_list_snapshot();
+    let mut session = PersistedSession {
+        key: "android-scroll-chain".to_string(),
+        platform: TargetPlatform::Android,
+        device: "emulator-5554".to_string(),
+        endpoint: None,
+        cloud: false,
+        cloud_task_id: None,
+        seq: snapshot.seq,
+        snapshot: Some(snapshot.clone()),
+        last_observed: None,
+        actions_since_observed: None,
+    };
+    session.record_observation(snapshot);
+    save_session(dir.path(), &session).expect("save baseline session");
+
+    let mut session1 = load_session_optional(dir.path(), &session.key)
+        .expect("load turn 1")
+        .expect("session exists");
+    let mut engine1 = InteractEngine::new(MockBackend {
+        device_size: Some(ScreenSize::new(1080, 2400)),
+        ..MockBackend::sample_android()
+    });
+    engine1.restore_persisted(session1.seq, session1.snapshot.clone());
+    let first = execute_engine_scroll_with_fallback(
+        &mut engine1,
+        Direction::Up,
+        0.6,
+        false,
+        session1.last_observed.as_ref(),
+        session1.actions_since_observed.as_deref(),
+    )
+    .expect("first scroll");
+    assert_eq!(first.json["start"]["y"], json!(672));
+    assert_eq!(first.json["scroll_container"], json!([0, 672, 1080, 1665]));
+    assert!(engine1.active_snapshot().is_none());
+    assert_eq!(engine1.backend().reads, 0);
+    session1.record_action("scroll");
+    assert!(sync_session_after_turn(
+        &mut session1,
+        &mut engine1,
+        &Ok(first)
+    ));
+    save_session(dir.path(), &session1).expect("save after first scroll");
+
+    let mut session2 = load_session_optional(dir.path(), &session.key)
+        .expect("load turn 2")
+        .expect("session exists");
+    assert!(
+        session2.snapshot.is_none(),
+        "active snapshot must remain invalidated on disk"
+    );
+    let mut engine2 = InteractEngine::new(MockBackend {
+        device_size: Some(ScreenSize::new(1080, 2400)),
+        ..MockBackend::sample_android()
+    });
+    engine2.restore_persisted(session2.seq, session2.snapshot.clone());
+    let second = execute_engine_scroll_with_fallback(
+        &mut engine2,
+        Direction::Up,
+        0.6,
+        false,
+        session2.last_observed.as_ref(),
+        session2.actions_since_observed.as_deref(),
+    )
+    .expect("second consecutive scroll");
+    assert_eq!(second.json["start"]["y"], json!(672));
+    assert_eq!(second.json["scroll_container"], json!([0, 672, 1080, 1665]));
+    assert_eq!(engine2.backend().swipes[0].0, Point { x: 540, y: 672 });
+    assert_eq!(engine2.backend().reads, 0, "must not re-read UI tree");
+    assert!(engine2.active_snapshot().is_none());
+
+    let tap_err = execute_engine_tap(
+        &mut engine2,
+        &TapSpec {
+            target: Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            },
+        },
+    )
+    .expect_err("snapshot refs must remain stale after consecutive scrolls");
+    assert_eq!(tap_err.code, "stale_ref");
+    session2.record_action("scroll");
+    assert_eq!(
+        session2.actions_since_observed.as_deref(),
+        Some(&["scroll".to_string(), "scroll".to_string()][..])
+    );
+}
+
+#[test]
+fn scroll_container_reuse_stops_after_non_scroll_action_rotation_or_newer_seq() {
+    let snapshot = header_over_list_snapshot();
+
+    for non_scroll in [
+        "tap",
+        "long-tap",
+        "type",
+        "swipe",
+        "swipe-catch",
+        "press",
+        "open",
+    ] {
+        let mut engine = InteractEngine::new(MockBackend {
+            device_size: Some(ScreenSize::new(1080, 2400)),
+            ..MockBackend::sample_android()
+        });
+        engine.restore_persisted(snapshot.seq, None);
+        let actions = vec!["scroll".to_string(), non_scroll.to_string()];
+        let out = execute_engine_scroll_with_fallback(
+            &mut engine,
+            Direction::Up,
+            0.6,
+            false,
+            Some(&snapshot),
+            Some(&actions),
+        )
+        .expect("scroll after non-scroll");
+        assert_eq!(
+            out.json["start"]["y"],
+            json!(480),
+            "intervening {non_scroll} must clear cached scroll container reuse"
+        );
+        assert!(out.json.get("scroll_container").is_none());
+    }
+
+    let mut rotated_engine = InteractEngine::new(MockBackend {
+        device_size: Some(ScreenSize::new(2400, 1080)),
+        ..MockBackend::sample_android()
+    });
+    rotated_engine.restore_persisted(snapshot.seq, None);
+    let scroll_only = vec!["scroll".to_string()];
+    let rotated = execute_engine_scroll_with_fallback(
+        &mut rotated_engine,
+        Direction::Up,
+        0.6,
+        false,
+        Some(&snapshot),
+        Some(&scroll_only),
+    )
+    .expect("rotated scroll");
+    let (expected_start, expected_end) =
+        scroll_points_for_direction(Direction::Up, ScreenSize::new(2400, 1080), 0.6);
+    assert_eq!(
+        rotated_engine.backend().swipes,
+        vec![(expected_start, expected_end, 350)]
+    );
+    assert!(rotated.json.get("scroll_container").is_none());
+
+    let mut newer_seq_engine = InteractEngine::new(MockBackend {
+        device_size: Some(ScreenSize::new(1080, 2400)),
+        ..MockBackend::sample_android()
+    });
+    newer_seq_engine.restore_persisted(snapshot.seq + 1, None);
+    let newer_out = execute_engine_scroll_with_fallback(
+        &mut newer_seq_engine,
+        Direction::Up,
+        0.6,
+        false,
+        Some(&snapshot),
+        Some(&scroll_only),
+    )
+    .expect("scroll after newer seq");
+    assert_eq!(newer_out.json["start"]["y"], json!(480));
+    assert!(newer_out.json.get("scroll_container").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn daemon_consecutive_scrolls_preserve_container_and_invalidate_on_action_or_rotation() {
+    use crate::daemon::{
+        spawn_in_process_daemon, BoxedWarmBackend, DaemonServerConfig, OpenedWarmTarget,
+        WarmDeviceBackend,
+    };
+    use tempfile::TempDir;
+
+    struct ScrollDaemonMockPhone {
+        size: Arc<Mutex<ScreenSize>>,
+        reads: Arc<Mutex<usize>>,
+        swipes: Arc<Mutex<Vec<(Point, Point, u32)>>>,
+    }
+
+    impl InteractBackend for ScrollDaemonMockPhone {
+        fn platform(&self) -> Platform {
+            Platform::Android
+        }
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            *self.reads.lock().unwrap() += 1;
+            let snap = header_over_list_snapshot();
+            Ok(RawScreen {
+                size: Some(*self.size.lock().unwrap()),
+                app: snap.app,
+                elements: snap.elements,
+                formatted: snap.formatted,
+            })
+        }
+        fn current_screen_size(&mut self) -> Option<ScreenSize> {
+            Some(*self.size.lock().unwrap())
+        }
+        fn tap(&mut self, _point: Point) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&mut self, _text: &str, _clear: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
+            self.swipes.lock().unwrap().push((start, end, duration_ms));
+            Ok(())
+        }
+        fn key(&mut self, _k: Option<&str>, _c: Option<u32>) -> Result<(), String> {
+            Ok(())
+        }
+        fn back(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn home(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn recent(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_app(&mut self, _a: &str, _act: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl WarmDeviceBackend for ScrollDaemonMockPhone {
+        fn driver_name(&self) -> &'static str {
+            "adb"
+        }
+        fn screenshot(&mut self) -> Result<Vec<u8>, CliError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("run").join("scroll-chain.sock");
+    let sessions_dir = dir.path().join("sessions");
+    let size = Arc::new(Mutex::new(ScreenSize::new(1080, 2400)));
+    let reads = Arc::new(Mutex::new(0usize));
+    let swipes = Arc::new(Mutex::new(Vec::<(Point, Point, u32)>::new()));
+    let size_c = Arc::clone(&size);
+    let reads_c = Arc::clone(&reads);
+    let swipes_c = Arc::clone(&swipes);
+
+    let handle = spawn_in_process_daemon(DaemonServerConfig {
+        socket_path: sock_path.clone(),
+        idle_secs: 60,
+        sessions_dir,
+        opener: Some(Arc::new(move |_g| {
+            Ok(OpenedWarmTarget {
+                device_id: "emulator-5554".to_string(),
+                platform: TargetPlatform::Android,
+                endpoint_key: None,
+                backend: BoxedWarmBackend::new(ScrollDaemonMockPhone {
+                    size: Arc::clone(&size_c),
+                    reads: Arc::clone(&reads_c),
+                    swipes: Arc::clone(&swipes_c),
+                }),
+            })
+        })),
+        resolver: Some(Arc::new(|_g| {
+            Ok((TargetPlatform::Android, "emulator-5554".to_string(), None))
+        })),
+    })
+    .expect("start daemon");
+
+    let global = GlobalOptions {
+        daemon: true,
+        daemon_sock: Some(sock_path.to_string_lossy().into_owned()),
+        platform: Some(TargetPlatform::Android),
+        device: Some("emulator-5554".to_string()),
+        session: Some("scroll-chain-daemon".to_string()),
+        ..Default::default()
+    };
+    let snap_cmd = Command::Snapshot {
+        interactive: false,
+        read: crate::cli::SnapshotReadMode::Tree,
+        screenshot: None,
+        som: None,
+        diff: false,
+    };
+    let scroll_up = Command::Scroll {
+        direction: Direction::Up,
+        amount: 0.6,
+    };
+
+    dispatch_command(&global, &snap_cmd).expect("initial snapshot");
+    let first = dispatch_command(&global, &scroll_up).expect("first scroll");
+    let second = dispatch_command(&global, &scroll_up).expect("second consecutive scroll");
+    assert_eq!(first.json["start"]["y"], json!(672));
+    assert_eq!(first.json["scroll_container"], json!([0, 672, 1080, 1665]));
+    assert_eq!(second.json["start"]["y"], json!(672));
+    assert_eq!(second.json["scroll_container"], json!([0, 672, 1080, 1665]));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        1,
+        "consecutive scrolls must not re-read"
+    );
+
+    dispatch_command(
+        &global,
+        &Command::Press {
+            key: "back".to_string(),
+        },
+    )
+    .expect("press back");
+    let after_press = dispatch_command(&global, &scroll_up).expect("scroll after press");
+    assert_eq!(after_press.json["start"]["y"], json!(480));
+    assert!(after_press.json.get("scroll_container").is_none());
+
+    dispatch_command(&global, &snap_cmd).expect("second snapshot");
+    let before_rot = dispatch_command(&global, &scroll_up).expect("scroll before rotation");
+    assert_eq!(before_rot.json["start"]["y"], json!(672));
+    *size.lock().unwrap() = ScreenSize::new(2400, 1080);
+    let after_rot = dispatch_command(&global, &scroll_up).expect("scroll after rotation");
+    assert!(after_rot.json.get("scroll_container").is_none());
+    let (rot_start, rot_end) =
+        scroll_points_for_direction(Direction::Up, ScreenSize::new(2400, 1080), 0.6);
+    assert_eq!(
+        swipes.lock().unwrap().last().copied(),
+        Some((rot_start, rot_end, 350))
+    );
+
+    *size.lock().unwrap() = ScreenSize::new(1080, 2400);
+    let fresh = dispatch_command(&global, &snap_cmd).expect("third snapshot");
+    let fresh_seq = fresh.json["seq"].as_u64().expect("seq");
+    dispatch_command(&global, &scroll_up).expect("scroll before stale tap");
+    let tap_err = dispatch_command(
+        &global,
+        &Command::Tap(TapSpec {
+            target: Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(fresh_seq),
+            },
+        }),
+    )
+    .expect_err("refs remain stale after scroll");
+    assert_eq!(tap_err.code, "stale_ref");
+
+    handle.stop_and_join().expect("stop daemon");
 }
 
 #[test]

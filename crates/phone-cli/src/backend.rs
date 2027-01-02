@@ -6758,6 +6758,21 @@ pub fn execute_engine_scroll<B: InteractBackend>(
     execute_engine_scroll_with_humanize(engine, direction, amount, false)
 }
 
+/// Returns the last observed snapshot when it is still safe to reuse its cached scroll container
+/// across consecutive `scroll` actions without re-reading the UI tree.
+pub(crate) fn reusable_scroll_snapshot<'a>(
+    last_observed: Option<&'a SnapshotScreen>,
+    actions_since_observed: Option<&[String]>,
+    engine_seq: u64,
+    screen: ScreenSize,
+) -> Option<&'a SnapshotScreen> {
+    let actions = actions_since_observed?;
+    if actions.is_empty() || !actions.iter().all(|action| action == "scroll") {
+        return None;
+    }
+    last_observed.filter(|snap| snap.seq == engine_seq && snap.size == Some(screen))
+}
+
 /// Runs `scroll` on an [`InteractEngine`] with optional natural touch motion (`humanize`).
 ///
 /// # Errors
@@ -6769,10 +6784,30 @@ pub fn execute_engine_scroll_with_humanize<B: InteractBackend>(
     amount: f64,
     humanize: bool,
 ) -> Result<CommandOutput, CliError> {
+    execute_engine_scroll_with_fallback(engine, direction, amount, humanize, None, None)
+}
+
+/// Runs `scroll` on an [`InteractEngine`], reusing `last_observed` for scroll-container clamping
+/// across consecutive `scroll` calls when `engine.active_snapshot()` has been invalidated.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on driver failure.
+pub(crate) fn execute_engine_scroll_with_fallback<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
+    direction: Direction,
+    amount: f64,
+    humanize: bool,
+    last_observed: Option<&SnapshotScreen>,
+    actions_since_observed: Option<&[String]>,
+) -> Result<CommandOutput, CliError> {
     let screen = gesture_screen_size(engine);
     let (mut start, mut end) = scroll_points_for_direction(direction, screen, amount);
     let mut scroll_container = None;
-    if let Some(snapshot) = engine.active_snapshot() {
+    let container_snapshot = engine.active_snapshot().or_else(|| {
+        reusable_scroll_snapshot(last_observed, actions_since_observed, engine.seq(), screen)
+    });
+    if let Some(snapshot) = container_snapshot {
         if let Some(container) = best_cached_scroll_container(snapshot, screen, direction) {
             if let Some((clamped_start, clamped_end)) =
                 clamp_scroll_points_to_container(direction, start, end, container, screen)
@@ -7273,7 +7308,14 @@ pub fn run_local_scroll(
                 ));
             }
         }
-        let out = execute_engine_scroll_with_humanize(engine, direction, amount, humanize)?;
+        let out = execute_engine_scroll_with_fallback(
+            engine,
+            direction,
+            amount,
+            humanize,
+            session.last_observed.as_ref(),
+            session.actions_since_observed.as_deref(),
+        )?;
         if let Some(mobile_plat) = session.platform.as_mobile_platform() {
             if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
                 out.json["start"]["x"]
