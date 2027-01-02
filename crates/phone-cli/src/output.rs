@@ -2996,4 +2996,45 @@ mod tests {
         );
         assert!(!markdown.contains("`password` `[password]`"), "{markdown}");
     }
+
+    #[test]
+    fn display_elements_preserves_scrollable_and_json_omits_it() {
+        let mut wrapper = make_drive_el(
+            "e0",
+            "android.view.View",
+            None,
+            None,
+            None,
+            [0, 1152, 1080, 1128],
+            false,
+        );
+        wrapper.scrollable = Some(true);
+        let child = make_drive_el(
+            "e1",
+            "android.widget.Button",
+            Some("Install"),
+            None,
+            None,
+            [40, 1200, 300, 100],
+            true,
+        );
+        let screen = SnapshotScreen {
+            seq: 5,
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.android.vending".to_string()),
+            elements: vec![wrapper, child],
+            formatted: Some(
+                "[1]<View /> \"Sheet\"  [0,1152][1080,2280]\n[2]<Button /> \"Install\"  [40,1200][340,1300]"
+                    .to_string(),
+            ),
+        };
+        let displayed: Vec<_> = display_elements(&screen, true).collect();
+        assert_eq!(displayed.len(), 2);
+        assert_eq!(displayed[0].text.as_deref(), Some("Sheet"));
+        assert_eq!(displayed[0].scrollable, Some(true));
+        assert_ne!(displayed[1].scrollable, Some(true));
+
+        let json_out = snapshot_to_json(&screen, true);
+        assert!(!json_out.to_string().contains("scrollable"));
+    }
 }
