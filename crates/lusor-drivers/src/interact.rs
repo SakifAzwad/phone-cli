@@ -120,6 +120,20 @@ impl InteractElement {
         is_picker_wheel(&self.class)
     }
 
+    /// Returns `true` when this is a text field with text in it that a new entry should follow.
+    ///
+    /// Android reports a hint as the field's text, so an empty Android field can match too.
+    /// iPhone password fields never match, because their text cannot be read.
+    #[must_use]
+    pub fn is_filled_text_field(&self) -> bool {
+        let text = match self.class.as_str() {
+            "TextField" | "TextView" | "SearchField" => &self.value,
+            class if class.ends_with("EditText") => &self.text,
+            _ => return false,
+        };
+        text.as_deref().is_some_and(|text| !text.is_empty())
+    }
+
     /// Returns `true` when this element behaves as a slider or seekbar.
     #[must_use]
     pub fn is_slider(&self) -> bool {
@@ -1350,6 +1364,33 @@ pub trait InteractBackend {
             }
             self.type_text(&step.chunk, clear && idx == 0)?;
         }
+        Ok(())
+    }
+
+    /// Focuses the text field at `frame` and types `text` after the text it already holds, in
+    /// one step. Returns `Ok(false)`, without touching the phone, when the driver has no such
+    /// step; the engine then taps, calls [`Self::move_caret_to_end`] and types.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn append_to_field(
+        &mut self,
+        _point: Point,
+        _frame: Frame,
+        _text: &str,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Moves the caret to the end of the focused field at `frame`. A tap leaves it where it lands,
+    /// often in the middle of a word. Does nothing when the driver has no such step, or knows that
+    /// the field is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn move_caret_to_end(&mut self, _frame: Frame) -> Result<(), String> {
         Ok(())
     }
 
@@ -2951,6 +2992,21 @@ impl<B: InteractBackend> InteractEngine<B> {
             }
         }
 
+        let append_to = resolved
+            .element
+            .as_ref()
+            .filter(|el| !clear && el.is_filled_text_field())
+            .map(|el| el.frame);
+        if let Some(field) = append_to {
+            if self
+                .backend
+                .append_to_field(resolved.point, field, text)
+                .map_err(InteractError::Driver)?
+            {
+                return Ok(FillDispatch::TapAndType { resolved });
+            }
+        }
+
         if let (Some(ref_id), Some(seq)) = (resolved.r#ref.as_deref(), snapshot_seq) {
             self.backend.tap_snapshot_ref(ref_id, seq, resolved.point)?;
         } else {
@@ -2960,6 +3016,11 @@ impl<B: InteractBackend> InteractEngine<B> {
         }
         if opens_field {
             self.wait_for_text_input();
+        }
+        if let Some(field) = append_to {
+            self.backend
+                .move_caret_to_end(field)
+                .map_err(InteractError::Driver)?;
         }
         self.backend
             .type_text(text, clear)
@@ -3001,6 +3062,12 @@ impl<B: InteractBackend> InteractEngine<B> {
             }
         }
 
+        let append_to = resolved
+            .element
+            .as_ref()
+            .filter(|el| !clear && el.is_filled_text_field())
+            .map(|el| el.frame);
+
         let tap_outcome = self
             .backend
             .tap_humanized(resolved.point, frame, screen)
@@ -3008,6 +3075,11 @@ impl<B: InteractBackend> InteractEngine<B> {
         resolved.point = tap_outcome.point;
         if opens_field {
             self.wait_for_text_input();
+        }
+        if let Some(field) = append_to {
+            self.backend
+                .move_caret_to_end(field)
+                .map_err(InteractError::Driver)?;
         }
         self.backend
             .type_text_humanized(text, clear)
@@ -3203,8 +3275,12 @@ mod tests {
     enum Call {
         ReadScreen,
         Tap(Point),
+        TapHumanized(Point),
         CheckUntargetedType,
         TypeText(String, bool),
+        TypeTextHumanized(String, bool),
+        AppendToField(Frame, String),
+        MoveCaretToEnd(Frame),
         SetValue(Frame, String),
         Swipe(Point, Point, u32),
         Key(Option<String>, Option<u32>),
@@ -3222,6 +3298,7 @@ mod tests {
         /// Answers for `text_input_connected`, in order; `None` once used up.
         input_connected: VecDeque<bool>,
         input_checks: usize,
+        appends_in_one_step: bool,
     }
 
     impl MockBackend {
@@ -3238,6 +3315,7 @@ mod tests {
                 untargeted_type_error: None,
                 input_connected: VecDeque::new(),
                 input_checks: 0,
+                appends_in_one_step: false,
             }
         }
     }
@@ -3257,6 +3335,20 @@ mod tests {
             Ok(())
         }
 
+        fn tap_humanized(
+            &mut self,
+            point: Point,
+            _frame: Option<Frame>,
+            _screen: Option<ScreenSize>,
+        ) -> Result<HumanizedTapOutcome, String> {
+            self.calls.push(Call::TapHumanized(point));
+            Ok(HumanizedTapOutcome {
+                point,
+                hold_ms: None,
+                hold_applied: false,
+            })
+        }
+
         fn text_input_connected(&mut self) -> Option<bool> {
             self.input_checks += 1;
             self.input_connected.pop_front()
@@ -3272,6 +3364,30 @@ mod tests {
 
         fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
             self.calls.push(Call::TypeText(text.to_string(), clear));
+            Ok(())
+        }
+
+        fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), String> {
+            self.calls
+                .push(Call::TypeTextHumanized(text.to_string(), clear));
+            Ok(())
+        }
+
+        fn append_to_field(
+            &mut self,
+            _point: Point,
+            frame: Frame,
+            text: &str,
+        ) -> Result<bool, String> {
+            if self.appends_in_one_step {
+                self.calls
+                    .push(Call::AppendToField(frame, text.to_string()));
+            }
+            Ok(self.appends_in_one_step)
+        }
+
+        fn move_caret_to_end(&mut self, frame: Frame) -> Result<(), String> {
+            self.calls.push(Call::MoveCaretToEnd(frame));
             Ok(())
         }
 
@@ -4407,6 +4523,77 @@ mod tests {
         assert_eq!(
             resolved.element.expect("element").class,
             "XCUIElementTypeTextView"
+        );
+    }
+
+    #[test]
+    fn filling_a_field_that_holds_text_types_after_it() {
+        let frame = [79, 516, 262, 40];
+        let field = |class: &str, text: &str, value: Option<&str>| {
+            let mut el = sample_el(text, None, Some("body"), class, frame);
+            el.value = value.map(ToString::to_string);
+            el
+        };
+        let ios = field("TextField", "Message", Some("Dinner at 7"));
+        let empty_ios = field("TextField", "Message", None);
+        let android = field("android.widget.EditText", "Dinner at 7", None);
+        let fill = |platform, el: &InteractElement, clear, one_step| {
+            let mut backend = MockBackend::new(platform, vec![el.clone()]);
+            backend.appends_in_one_step = one_step;
+            let mut engine = InteractEngine::new(backend);
+            engine
+                .fill(&Target::Selector(Selector::res("body")), " ok?", clear)
+                .expect("fill");
+            let mut calls = std::mem::take(&mut engine.backend.calls);
+            calls.retain(|call| *call != Call::ReadScreen);
+            calls
+        };
+        let tap = || Call::Tap(Point { x: 210, y: 536 });
+        let typed = |clear| Call::TypeText(" ok?".to_string(), clear);
+
+        assert_eq!(
+            fill(Platform::Ios, &ios, false, true),
+            [Call::AppendToField(frame, " ok?".to_string())]
+        );
+        assert_eq!(
+            fill(Platform::Android, &android, false, false),
+            [tap(), Call::MoveCaretToEnd(frame), typed(false)]
+        );
+        assert_eq!(fill(Platform::Ios, &ios, true, true), [tap(), typed(true)]);
+        assert_eq!(
+            fill(Platform::Ios, &empty_ios, false, true),
+            [tap(), typed(false)]
+        );
+
+        let fill_humanized = |platform, el: &InteractElement, clear, one_step| {
+            let mut backend = MockBackend::new(platform, vec![el.clone()]);
+            backend.appends_in_one_step = one_step;
+            let mut engine = InteractEngine::new(backend);
+            engine
+                .fill_humanized(&Target::Selector(Selector::res("body")), " ok?", clear)
+                .expect("fill_humanized");
+            let mut calls = std::mem::take(&mut engine.backend.calls);
+            calls.retain(|call| *call != Call::ReadScreen);
+            calls
+        };
+        let tap_h = || Call::TapHumanized(Point { x: 210, y: 536 });
+        let typed_h = |clear| Call::TypeTextHumanized(" ok?".to_string(), clear);
+
+        assert_eq!(
+            fill_humanized(Platform::Ios, &ios, false, true),
+            [tap_h(), Call::MoveCaretToEnd(frame), typed_h(false)]
+        );
+        assert_eq!(
+            fill_humanized(Platform::Android, &android, false, false),
+            [tap_h(), Call::MoveCaretToEnd(frame), typed_h(false)]
+        );
+        assert_eq!(
+            fill_humanized(Platform::Ios, &ios, true, true),
+            [tap_h(), typed_h(true)]
+        );
+        assert_eq!(
+            fill_humanized(Platform::Ios, &empty_ios, false, true),
+            [tap_h(), typed_h(false)]
         );
     }
 
