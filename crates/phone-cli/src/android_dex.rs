@@ -3257,6 +3257,52 @@ mod tests {
     }
 
     #[test]
+    fn dex_capture_preserves_scrollable_flag_on_interact_elements() {
+        let capture = json!({
+            "screen_dimensions": { "width": 1080, "height": 2400 },
+            "nodes": [
+                {
+                    "stable_id": "node_001",
+                    "class_name": "android.widget.HorizontalScrollView",
+                    "bounds": { "left": 0, "top": 567, "right": 1080, "bottom": 651 },
+                    "depth": 0,
+                    "visibility_pct": 100,
+                    "flags": { "scrollable": true, "enabled": true }
+                },
+                {
+                    "stable_id": "node_002",
+                    "class_name": "android.view.View",
+                    "bounds": { "left": 0, "top": 672, "right": 1080, "bottom": 2337 },
+                    "depth": 0,
+                    "visibility_pct": 100,
+                    "flags": { "scrollable": true, "enabled": true }
+                },
+                {
+                    "stable_id": "node_003",
+                    "class_name": "android.widget.TextView",
+                    "text": "Grand Hotel",
+                    "bounds": { "left": 48, "top": 720, "right": 900, "bottom": 820 },
+                    "depth": 1,
+                    "visibility_pct": 100,
+                    "flags": { "clickable": true, "enabled": true }
+                }
+            ]
+        });
+        let raw = parse_dex_capture_to_raw_screen(&capture).expect("dex capture");
+        assert_eq!(raw.elements.len(), 3);
+        assert_eq!(raw.elements[0].scrollable, Some(true));
+        assert_eq!(raw.elements[1].scrollable, Some(true));
+        assert_eq!(raw.elements[2].scrollable, None);
+        assert!(
+            !raw.formatted
+                .as_deref()
+                .unwrap_or("")
+                .contains("scrollable=true"),
+            "default verbosity omits scrollable=true from formatted tree"
+        );
+    }
+
+    #[test]
     fn dex_compose_empty_resource_id_derives_app_from_node_packages_and_recovers_view_icons() {
         let compose_capture = json!({
             "screen_dimensions": { "width": 1080, "height": 2400 },

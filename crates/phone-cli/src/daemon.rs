@@ -4103,67 +4103,7 @@ fn parse_legacy_snapshot_json(
         })?;
     let mut elements = Vec::with_capacity(raw_elements.len());
     for item in raw_elements {
-        let frame_arr = item
-            .get("frame")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == 4)
-            .ok_or_else(|| {
-                CliError::runtime(
-                    "daemon_error",
-                    "daemon snapshot element missing valid 4-element frame",
-                )
-            })?;
-        let mut frame = [0i32; 4];
-        for (slot, raw) in frame.iter_mut().zip(frame_arr.iter()) {
-            *slot = raw
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(|| {
-                    CliError::runtime(
-                        "daemon_error",
-                        "daemon snapshot element frame contains non-integer coordinate",
-                    )
-                })?;
-        }
-        elements.push(InteractElement {
-            r#ref: item
-                .get("ref")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            frame,
-            text: item
-                .get("text")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            desc: item
-                .get("desc")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            id: item
-                .get("res")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            class: item
-                .get("class")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            value: item
-                .get("value")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            range: None,
-            checked: item.get("checked").and_then(Value::as_bool),
-            selected: item.get("selected").and_then(Value::as_bool),
-            disabled: item.get("disabled").and_then(Value::as_bool),
-            focused: item.get("focused").and_then(Value::as_bool),
-            password: item.get("password").and_then(Value::as_bool),
-            hint: item
-                .get("hint")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            clickable: false,
-        });
+        elements.push(parse_legacy_snapshot_element(item)?);
     }
     Ok(SnapshotScreen {
         seq,
@@ -4171,6 +4111,71 @@ fn parse_legacy_snapshot_json(
         app,
         elements,
         formatted: None,
+    })
+}
+
+fn parse_legacy_snapshot_element(item: &Value) -> Result<InteractElement, CliError> {
+    let frame_arr = item
+        .get("frame")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 4)
+        .ok_or_else(|| {
+            CliError::runtime(
+                "daemon_error",
+                "daemon snapshot element missing valid 4-element frame",
+            )
+        })?;
+    let mut frame = [0i32; 4];
+    for (slot, raw) in frame.iter_mut().zip(frame_arr.iter()) {
+        *slot = raw
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| {
+                CliError::runtime(
+                    "daemon_error",
+                    "daemon snapshot element frame contains non-integer coordinate",
+                )
+            })?;
+    }
+    Ok(InteractElement {
+        r#ref: item
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        frame,
+        text: item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        desc: item
+            .get("desc")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        id: item
+            .get("res")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        class: item
+            .get("class")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        value: item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        range: None,
+        checked: item.get("checked").and_then(Value::as_bool),
+        selected: item.get("selected").and_then(Value::as_bool),
+        disabled: item.get("disabled").and_then(Value::as_bool),
+        focused: item.get("focused").and_then(Value::as_bool),
+        password: item.get("password").and_then(Value::as_bool),
+        scrollable: item.get("scrollable").and_then(Value::as_bool),
+        hint: item
+            .get("hint")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        clickable: false,
     })
 }
 
@@ -4571,6 +4576,7 @@ mod tests {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 },
@@ -4588,6 +4594,7 @@ mod tests {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: true,
                 },

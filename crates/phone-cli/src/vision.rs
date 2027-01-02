@@ -3394,6 +3394,7 @@ pub fn fuse_ax_and_vision_with_image(
             disabled: None,
             focused: None,
             password: None,
+            scrollable: None,
             hint: None,
             clickable: false,
         });

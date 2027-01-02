@@ -100,6 +100,7 @@ impl MockBackend {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 },
@@ -117,6 +118,7 @@ impl MockBackend {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 },
@@ -134,6 +136,7 @@ impl MockBackend {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 },
@@ -891,6 +894,7 @@ fn untargeted_type_omits_warning_on_chrome_only_ime_only_or_ime_present_snapshot
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     }];
@@ -941,6 +945,7 @@ fn untargeted_type_omits_warning_on_chrome_only_ime_only_or_ime_present_snapshot
         disabled: Some(true),
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     });
@@ -1106,9 +1111,16 @@ fn mock_scroll_element(frame: Frame, class: &str, text: Option<&str>) -> Interac
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     }
+}
+
+fn mock_scrollable_element(frame: Frame, class: &str, text: Option<&str>) -> InteractElement {
+    let mut el = mock_scroll_element(frame, class, text);
+    el.scrollable = Some(true);
+    el
 }
 
 fn header_over_list_snapshot() -> SnapshotScreen {
@@ -1362,6 +1374,132 @@ fn scroll_omits_container_when_keyboard_trim_exits_it() {
 }
 
 #[test]
+fn vertical_scroll_skips_horizontal_filter_strip_and_picks_compose_scrollable_list() {
+    let snapshot = SnapshotScreen {
+        seq: 1,
+        size: Some(ScreenSize::new(1080, 2400)),
+        app: Some("com.expedia.bookings".to_string()),
+        elements: vec![
+            mock_scrollable_element(
+                [0, 567, 1080, 84],
+                "android.widget.HorizontalScrollView",
+                None,
+            ),
+            mock_scrollable_element([0, 672, 1080, 1665], "android.view.View", None),
+        ],
+        formatted: Some("<HorizontalScrollView />\n<View />".to_string()),
+    };
+
+    for direction in [Direction::Down, Direction::Up] {
+        let mut engine = engine_with_cached_snapshot(snapshot.clone());
+        let out = execute_engine_scroll(&mut engine, direction, 0.6).expect("scroll");
+        let (start, end, _) = engine.backend().swipes[0];
+        assert!(
+            start.y >= 672 && end.y >= 672 && start.y <= 2336 && end.y <= 2336,
+            "{direction:?}: {start:?} -> {end:?} must stay inside the Compose list"
+        );
+        assert_eq!(out.json["scroll_container"], json!([0, 672, 1080, 1665]));
+        assert_eq!(engine.backend().reads, 0);
+    }
+}
+
+#[test]
+fn vertical_scroll_skips_horizontal_and_short_strip_containers_when_no_list_below() {
+    let cases = [
+        (
+            "HorizontalScrollView",
+            mock_scrollable_element(
+                [0, 567, 1080, 84],
+                "android.widget.HorizontalScrollView",
+                None,
+            ),
+        ),
+        (
+            "short RecyclerView strip",
+            mock_scrollable_element(
+                [0, 567, 1080, 84],
+                "androidx.recyclerview.widget.RecyclerView",
+                None,
+            ),
+        ),
+        (
+            "ViewPager2",
+            mock_scrollable_element(
+                [0, 672, 1080, 1665],
+                "androidx.viewpager2.widget.ViewPager2",
+                None,
+            ),
+        ),
+    ];
+
+    for (label, strip) in cases {
+        let snapshot = SnapshotScreen {
+            seq: 1,
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.expedia.bookings".to_string()),
+            elements: vec![strip],
+            formatted: Some("<View />".to_string()),
+        };
+        for direction in [Direction::Down, Direction::Up] {
+            let mut engine = engine_with_cached_snapshot(snapshot.clone());
+            let out = execute_engine_scroll(&mut engine, direction, 0.6).expect("scroll");
+            let expected = scroll_points_for_direction(direction, ScreenSize::new(1080, 2400), 0.6);
+            assert_eq!(
+                engine.backend().swipes,
+                vec![(expected.0, expected.1, 350)],
+                "{label} ({direction:?}) must fall back to default screen swipe"
+            );
+            assert!(
+                out.json.get("scroll_container").is_none(),
+                "{label} ({direction:?}) must omit scroll_container"
+            );
+        }
+    }
+}
+
+#[test]
+fn horizontal_scroll_clamps_wide_horizontal_scroll_view_and_skips_narrow_or_vertical_only() {
+    let wide_strip = SnapshotScreen {
+        seq: 1,
+        size: Some(ScreenSize::new(1080, 2400)),
+        app: Some("com.expedia.bookings".to_string()),
+        elements: vec![mock_scrollable_element(
+            [300, 567, 780, 84],
+            "android.widget.HorizontalScrollView",
+            None,
+        )],
+        formatted: Some("<HorizontalScrollView />".to_string()),
+    };
+    for direction in [Direction::Right, Direction::Left] {
+        let mut engine = engine_with_cached_snapshot(wide_strip.clone());
+        let out = execute_engine_scroll(&mut engine, direction, 0.6).expect("scroll");
+        assert_eq!(out.json["scroll_container"], json!([300, 567, 780, 84]));
+    }
+
+    let skipped = [
+        mock_scrollable_element(
+            [460, 800, 160, 800],
+            "android.widget.HorizontalScrollView",
+            None,
+        ),
+        mock_scrollable_element([300, 800, 780, 800], "android.widget.ScrollView", None),
+        mock_scrollable_element([300, 800, 780, 800], "android.widget.ListView", None),
+    ];
+    for element in skipped {
+        let snapshot = SnapshotScreen {
+            seq: 1,
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.example.app".to_string()),
+            elements: vec![element],
+            formatted: Some("<View />".to_string()),
+        };
+        let mut engine = engine_with_cached_snapshot(snapshot);
+        let out = execute_engine_scroll(&mut engine, Direction::Right, 0.6).expect("scroll");
+        assert!(out.json.get("scroll_container").is_none());
+    }
+}
+
+#[test]
 fn scroll_reports_an_error_when_the_keyboard_leaves_no_room() {
     let (out, swipes) = scroll_with_keyboard(Some([0, 380, 1080, 2020]), Direction::Down, 0.6);
     let err = out.expect_err("nothing above the keyboard to swipe on");
@@ -1536,6 +1674,7 @@ fn last_observed_survives_an_action_and_records_the_action() {
             disabled: None,
             focused: None,
             password: None,
+            scrollable: None,
             hint: None,
             clickable: true,
         }],
@@ -2113,6 +2252,7 @@ fn interactive_filter_ignores_false_android_checked_selected_flags() {
         disabled: Some(false),
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -2130,6 +2270,7 @@ fn interactive_filter_ignores_false_android_checked_selected_flags() {
         disabled: Some(false),
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -2147,6 +2288,7 @@ fn interactive_filter_ignores_false_android_checked_selected_flags() {
         disabled: Some(false),
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -3197,6 +3339,7 @@ fn snapshot_interactive_filter_keeps_clickable_textviews_and_drops_inert_wrapper
         disabled: Some(false),
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -3214,6 +3357,7 @@ fn snapshot_interactive_filter_keeps_clickable_textviews_and_drops_inert_wrapper
         disabled: Some(false),
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -4278,6 +4422,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -4295,6 +4440,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -4312,6 +4458,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -4329,6 +4476,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -4346,6 +4494,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 disabled: Some(true),
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -5495,6 +5644,7 @@ fn map_record_live_polling_infers_transitions_and_flushes_atomically() {
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -5617,6 +5767,7 @@ fn walk_bfs_denylist_dry_run_and_checkpoint_resume() {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             };
@@ -6389,6 +6540,7 @@ fn walk_replay_aborts_on_wrong_screen_wrong_app_denylist_or_switch_control() {
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -7268,6 +7420,7 @@ impl MockLiveDevice {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             }],
@@ -8141,6 +8294,7 @@ fn make_record_screen(
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     }];
@@ -8315,6 +8469,7 @@ fn record_mock_device_writes_steps_pngs_hashes_change_detection_and_unix_modes()
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -8332,6 +8487,7 @@ fn record_mock_device_writes_steps_pngs_hashes_change_detection_and_unix_modes()
         disabled: None,
         focused: None,
         password: None,
+        scrollable: None,
         hint: None,
         clickable: false,
     };
@@ -8726,6 +8882,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -8743,6 +8900,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -8760,6 +8918,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -8777,6 +8936,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             },
@@ -9465,6 +9625,7 @@ fn record_sanitize_redacts_quoted_password_values_and_json_keys() {
             disabled: None,
             focused: None,
             password: None,
+            scrollable: None,
             hint: None,
             clickable: false,
         }],
@@ -9679,6 +9840,7 @@ fn record_sanitize_redacts_multiline_json_quoted_passwords() {
             disabled: None,
             focused: None,
             password: None,
+            scrollable: None,
             hint: None,
             clickable: false,
         }],
@@ -13180,6 +13342,7 @@ fn snapshot_screenshot_attachment_png_dimensions_and_mcp_image_content() {
             disabled: None,
             focused: None,
             password: None,
+            scrollable: None,
             hint: None,
             clickable: false,
         }],
@@ -18556,6 +18719,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: false,
                     },
@@ -18573,6 +18737,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: Some(true),
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: false,
                     },
@@ -19116,6 +19281,7 @@ mod daemon_and_android_dex_tests {
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             };
@@ -19725,6 +19891,7 @@ mod daemon_and_android_dex_tests {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 }],
@@ -20895,6 +21062,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: false,
                     },
@@ -20912,6 +21080,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: false,
                     },
@@ -20929,6 +21098,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: true,
                     },
@@ -20946,6 +21116,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: true,
                     },
@@ -20979,6 +21150,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: false,
                     },
@@ -20996,6 +21168,7 @@ mod daemon_and_android_dex_tests {
                         disabled: None,
                         focused: None,
                         password: None,
+                        scrollable: None,
                         hint: None,
                         clickable: true,
                     },
@@ -22401,6 +22574,7 @@ mod vision_hybrid_tests {
             disabled: None,
             focused: None,
             password: None,
+            scrollable: None,
             hint: None,
             clickable: false,
         };
@@ -22604,6 +22778,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 },
@@ -22621,6 +22796,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 },
@@ -22791,6 +22967,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             }],
@@ -23317,6 +23494,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 disabled: None,
                 focused: None,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable: false,
             }],
@@ -23959,6 +24137,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 }],
@@ -24742,6 +24921,7 @@ fn daemon_discovered_wda_endpoint_change_invalidates_refs_and_reopens_actor() {
                     disabled: None,
                     focused: None,
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: false,
                 }],

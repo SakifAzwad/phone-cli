@@ -1339,6 +1339,7 @@ fn collect_vphone_elements(node: &Value, out: &mut Vec<InteractElement>) {
                 disabled,
                 focused,
                 password: None,
+                scrollable: None,
                 hint: None,
                 clickable,
             });

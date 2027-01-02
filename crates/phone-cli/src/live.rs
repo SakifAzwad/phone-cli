@@ -4571,6 +4571,7 @@ mod tests {
                     disabled: Some(false),
                     focused: Some(true),
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: true,
                 }],

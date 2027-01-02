@@ -647,12 +647,27 @@ fn swipe_safe_inclusive_rect(screen: ScreenSize) -> Option<InclusiveRect> {
     Some((min_x, min_y, max_x, max_y))
 }
 
-fn is_known_scroll_container_class(class: &str) -> bool {
-    let trimmed = class.trim();
-    if trimmed.is_empty() {
+const MIN_SCROLL_CONTAINER_AXIS_PCT: i64 = 15;
+
+fn is_horizontal_only_scroll_class(lower: &str) -> bool {
+    lower.contains("horizontalscrollview") || lower.contains("viewpager")
+}
+
+fn is_vertical_only_scroll_class(lower: &str) -> bool {
+    if (lower.contains("scrollview") && !lower.contains("horizontal"))
+        || lower.contains("listview")
+        || lower.contains("tableview")
+    {
+        return true;
+    }
+    let simple = lower.rsplit(['.', '$']).next().unwrap_or(lower);
+    matches!(simple, "table" | "xcuielementtypetable")
+}
+
+fn is_known_scroll_container_class(lower: &str) -> bool {
+    if lower.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
     if lower.contains("scrollview")
         || lower.contains("recyclerview")
         || lower.contains("listview")
@@ -665,7 +680,7 @@ fn is_known_scroll_container_class(class: &str) -> bool {
     {
         return true;
     }
-    let simple = lower.rsplit(['.', '$']).next().unwrap_or(&lower);
+    let simple = lower.rsplit(['.', '$']).next().unwrap_or(lower);
     matches!(simple, "table" | "xcuielementtypetable")
 }
 
@@ -673,25 +688,59 @@ fn element_is_scroll_container(
     el: &InteractElement,
     idx: usize,
     chrome_flags: Option<&[(bool, bool)]>,
+    direction: Direction,
 ) -> bool {
-    let flagged = chrome_flags
-        .and_then(|flags| flags.get(idx).copied())
-        .is_some_and(|(scrollable, _)| scrollable);
-    flagged || is_known_scroll_container_class(&el.class)
+    let lower = el.class.trim().to_ascii_lowercase();
+    match direction {
+        Direction::Up | Direction::Down => {
+            if is_horizontal_only_scroll_class(&lower) {
+                return false;
+            }
+        }
+        Direction::Left | Direction::Right => {
+            if is_vertical_only_scroll_class(&lower) {
+                return false;
+            }
+        }
+    }
+    let flagged = el.scrollable == Some(true)
+        || chrome_flags
+            .and_then(|flags| flags.get(idx).copied())
+            .is_some_and(|(scrollable, _)| scrollable);
+    flagged || is_known_scroll_container_class(&lower)
 }
 
-/// Largest visible explicit scrollable whose on-screen bounds overlap the screen center band.
-fn best_cached_scroll_container(screen: &SnapshotScreen, size: ScreenSize) -> Option<Frame> {
+fn meets_min_scroll_axis_extent(visible: Frame, size: ScreenSize, direction: Direction) -> bool {
+    match direction {
+        Direction::Up | Direction::Down => {
+            i64::from(visible[3]) * 100 >= i64::from(size.height) * MIN_SCROLL_CONTAINER_AXIS_PCT
+        }
+        Direction::Left | Direction::Right => {
+            i64::from(visible[2]) * 100 >= i64::from(size.width) * MIN_SCROLL_CONTAINER_AXIS_PCT
+        }
+    }
+}
+
+/// Largest visible explicit scrollable whose on-screen bounds overlap the screen center band
+/// and cover at least 15% of the screen along the requested scroll axis.
+fn best_cached_scroll_container(
+    screen: &SnapshotScreen,
+    size: ScreenSize,
+    direction: Direction,
+) -> Option<Frame> {
     let chrome_flags = crate::map::parse_formatted_chrome_flags(screen);
     let center_band = screen_center_band(size)?;
     let mut best: Option<(i64, Frame)> = None;
     for (idx, el) in screen.elements.iter().enumerate() {
-        if !element_is_scroll_container(el, idx, chrome_flags.as_deref()) {
+        if !element_is_scroll_container(el, idx, chrome_flags.as_deref(), direction) {
             continue;
         }
         let Some(visible) = visible_frame_on_screen(el.frame, size) else {
             continue;
         };
+        if !meets_min_scroll_axis_extent(visible, size, direction) {
+            continue;
+        }
         let Some(visible_rect) = frame_inclusive_rect(visible) else {
             continue;
         };
@@ -6499,7 +6548,7 @@ pub fn execute_engine_scroll_with_humanize<B: InteractBackend>(
     let (mut start, mut end) = scroll_points_for_direction(direction, screen, amount);
     let mut scroll_container = None;
     if let Some(snapshot) = engine.active_snapshot() {
-        if let Some(container) = best_cached_scroll_container(snapshot, screen) {
+        if let Some(container) = best_cached_scroll_container(snapshot, screen, direction) {
             if let Some((clamped_start, clamped_end)) =
                 clamp_scroll_points_to_container(direction, start, end, container, screen)
             {
@@ -7298,6 +7347,7 @@ mod tests {
                     disabled: Some(false),
                     focused: Some(true),
                     password: None,
+                    scrollable: None,
                     hint: None,
                     clickable: true,
                 }],
@@ -7395,6 +7445,7 @@ mod tests {
             disabled: None,
             focused: Some(true),
             password: None,
+            scrollable: None,
             hint: None,
             clickable: true,
         };
