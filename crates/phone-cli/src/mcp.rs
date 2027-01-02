@@ -2205,6 +2205,7 @@ fn parse_mcp_type(args: &Value) -> Result<TypeSpec, CliError> {
         .to_string();
     let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
     let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+    let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(false);
     let index = args
         .get("index")
         .and_then(Value::as_u64)
@@ -2239,12 +2240,19 @@ fn parse_mcp_type(args: &Value) -> Result<TypeSpec, CliError> {
             "text is required unless clear is true",
         ));
     }
+    if text.is_empty() && verify {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "verify needs text to check, so it cannot be used to clear a field",
+        ));
+    }
 
     Ok(TypeSpec {
         text,
         target,
         clear,
         submit,
+        verify,
     })
 }
 
@@ -2633,6 +2641,7 @@ pub fn mcp_tool_definitions_with_options(
                     "index": { "type": "integer" },
                     "clear": { "type": "boolean", "description": "Clear the field before typing. With empty or omitted text, clear only." },
                     "submit": { "type": "boolean" },
+                    "verify": { "type": "boolean", "description": "Read the screen after typing and fail with type_unverified, before submit, when the target field does not show the text (default false)." },
                     "humanize": { "type": "boolean", "description": "Use natural per-chunk typing cadence (default false)." },
                     "device": { "type": "string" },
                     "platform": { "type": "string", "enum": platform_enum },
