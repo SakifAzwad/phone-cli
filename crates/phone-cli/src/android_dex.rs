@@ -1393,7 +1393,7 @@ impl AndroidDexClient {
         self.call_inner(op, args, None)
     }
 
-    fn call_with_timeout(
+    pub(crate) fn call_with_timeout(
         &mut self,
         op: &str,
         args: Option<Value>,

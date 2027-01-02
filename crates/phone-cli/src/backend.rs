@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::adb::{
     android_keycode_for_name, android_keycode_for_press_key, android_media_session_dispatch_cmd,
@@ -42,8 +42,8 @@ use crate::cli::{
 };
 use crate::cloud;
 use crate::daemon::{
-    probe_daemon_status, resolve_daemon_socket_path, BoxedWarmBackend, OpenedWarmTarget,
-    WarmDeviceBackend,
+    probe_daemon_status, resolve_daemon_socket_path, BoxedWarmBackend, DaemonDexShare,
+    OpenedWarmTarget, WarmDeviceBackend,
 };
 use crate::device_aliases::{
     canonical_device_key, load_default_device_registry_best_effort,
@@ -850,6 +850,7 @@ const ANDROID_SCREEN_OFF_ERROR: &str =
 pub(crate) struct LocalAdbBackend {
     transport: AdbTransportMode,
     dex: Option<AndroidDexClient>,
+    dex_share: Option<Box<DaemonDexShare>>,
     dex_attempted: bool,
     dex_ever_connected: bool,
     dex_restart_attempts: u8,
@@ -862,6 +863,7 @@ impl LocalAdbBackend {
         Self {
             transport: AdbTransportMode::System(client),
             dex: None,
+            dex_share: None,
             dex_attempted: false,
             dex_ever_connected: false,
             dex_restart_attempts: 0,
@@ -878,6 +880,7 @@ impl LocalAdbBackend {
                     session: None,
                 },
                 dex: None,
+                dex_share: None,
                 dex_attempted: false,
                 dex_ever_connected: false,
                 dex_restart_attempts: 0,
@@ -894,6 +897,7 @@ impl LocalAdbBackend {
         Self {
             transport: AdbTransportMode::System(client),
             dex: Some(dex),
+            dex_share: None,
             dex_attempted: true,
             dex_ever_connected: true,
             dex_restart_attempts: 0,
@@ -909,6 +913,7 @@ impl LocalAdbBackend {
         Self {
             transport: AdbTransportMode::System(client),
             dex: None,
+            dex_share: None,
             dex_attempted: false,
             dex_ever_connected: false,
             dex_restart_attempts: 0,
@@ -924,6 +929,7 @@ impl LocalAdbBackend {
                 session: Some(session),
             },
             dex: None,
+            dex_share: None,
             dex_attempted: true,
             dex_ever_connected: false,
             dex_restart_attempts: 0,
@@ -967,6 +973,25 @@ impl LocalAdbBackend {
         self.dex.as_mut().is_some_and(AndroidDexClient::is_alive)
     }
 
+    /// Runs one helper call for another process that shares this connection through the daemon.
+    fn android_dex_call(
+        &mut self,
+        op: &str,
+        args: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(u64, Value), AndroidDexError> {
+        if self.dex.is_none() && !self.dex_ever_connected {
+            // Another process may have held the phone's only screen reader at the first attempt.
+            self.dex_attempted = false;
+        }
+        let dex = self.ensure_dex().ok_or(AndroidDexError::NotStaged)?;
+        let result = dex.call_with_timeout(op, args, timeout);
+        if let Err(err) = &result {
+            self.drop_dex_on_transport_err(err);
+        }
+        result
+    }
+
     fn ensure_direct_session(&mut self) -> Result<&mut DirectAdbSession, String> {
         let AdbTransportMode::Direct { serial, session } = &mut self.transport else {
             return Err("not using direct-adb transport".to_string());
@@ -1008,6 +1033,11 @@ impl LocalAdbBackend {
                 return self.dex.as_mut();
             }
             return None;
+        }
+        if let Some(client) = self.dex_share.as_ref().and_then(|s| s.connect()) {
+            self.dex_ever_connected = true;
+            self.dex = Some(client);
+            return self.dex.as_mut();
         }
         let serial = self.serial()?.to_string();
         let prefer_direct = self.is_direct_adb();
@@ -5119,7 +5149,11 @@ where
 
     let inner = match target {
         ResolvedLocalTarget::Android { serial, direct_adb } => {
-            BoxedLocalBackend::Android(LocalAdbBackend::new_with_mode(serial, direct_adb))
+            // A command that does not run inside the daemon (`phone walk`) still shares its helper.
+            let share = DaemonDexShare::new(global, &serial, direct_adb, false);
+            let mut adb = LocalAdbBackend::new_with_mode(serial, direct_adb);
+            adb.dex_share = share.map(Box::new);
+            BoxedLocalBackend::Android(adb)
         }
         ResolvedLocalTarget::IosNative {
             device_id, driver, ..
@@ -5492,7 +5526,11 @@ pub(crate) fn open_local_live_device(global: &GlobalOptions) -> Result<LocalLive
 
     let backend = match target {
         ResolvedLocalTarget::Android { serial, direct_adb } => {
+            // Android lets only one process read the screen at a time. This one keeps reading, so
+            // it goes through the daemon, where other `phone` commands find the same connection.
+            let share = DaemonDexShare::new(global, &serial, direct_adb, true);
             let mut adb = LocalAdbBackend::new_with_mode(serial, direct_adb);
+            adb.dex_share = share.map(Box::new);
             initial_size = adb.wm_size();
             BoxedLocalBackend::Android(adb)
         }
@@ -5874,6 +5912,18 @@ impl WarmDeviceBackend for BoxedLocalBackend {
 
     fn android_dex_warm(&mut self) -> bool {
         Self::android_dex_warm(self)
+    }
+
+    fn android_dex_call(
+        &mut self,
+        op: &str,
+        args: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(u64, Value), AndroidDexError> {
+        match self {
+            Self::Android(b) => b.android_dex_call(op, args, timeout),
+            _ => Err(AndroidDexError::NotStaged),
+        }
     }
 
     fn scroll_wheel(

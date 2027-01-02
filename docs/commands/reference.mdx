@@ -410,6 +410,8 @@ Serves a self-contained browser Live View bound strictly to `127.0.0.1` for a co
 
 Local CLI and MCP actions record lightweight, bounded, private (`0700`/`0600`) per-device JSONL action events under `~/.phone-cli/live-events/` (overrideable via `PHONE_CLI_LIVE_EVENTS_DIR`) served on authenticated `GET /events`. Event logging is best-effort and never blocks or fails a device action.
 
+On Android with `adb`, `phone live` and `phone record` read the screen through the warm daemon and start it if it is not running, because Android lets only one process read the screen at a time. Other `phone` commands then keep working on the same phone. `phone walk` uses the daemon the same way when it is already running. `PHONE_CLI_DAEMON=0` turns this off.
+
 Options:
 
 - `--port <0..65535>`: Loopback port to bind (`0` or omitted binds an ephemeral port).
