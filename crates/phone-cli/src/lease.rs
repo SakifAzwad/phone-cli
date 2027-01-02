@@ -509,9 +509,9 @@ fn note_direct_adb_device(device_id: &str) {
 
 /// Returns the serial that stays the same however the phone is connected.
 ///
-/// A Wi-Fi `adb` address is asked for its `ro.serialno`. Any other ID is returned as is, because
-/// the USB ID of an Android phone is that same serial.
-fn hardware_serial(device_id: &str) -> Option<String> {
+/// A Wi-Fi `adb` address is asked for its `ro.serialno` (bounded by `timeout` when provided).
+/// Any other ID is returned as is, because the USB ID of an Android phone is that same serial.
+fn hardware_serial_with_timeout(device_id: &str, timeout: Option<Duration>) -> Option<String> {
     if !is_wireless_adb_id(device_id) {
         return Some(device_id.to_string());
     }
@@ -532,7 +532,14 @@ fn hardware_serial(device_id: &str) -> Option<String> {
     if direct || find_adb_executable().is_none() {
         return None;
     }
-    let serial = AdbClient::new(device_id)
+    let mut client = AdbClient::new(device_id);
+    if let Some(budget) = timeout {
+        if budget.is_zero() {
+            return None;
+        }
+        client = client.with_timeout(budget);
+    }
+    let serial = client
         .probe_hardware_serial()
         .filter(|serial| is_unique_hardware_serial(serial))?;
     HARDWARE_SERIALS
@@ -540,6 +547,10 @@ fn hardware_serial(device_id: &str) -> Option<String> {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(device_id.to_string(), (serial.clone(), Instant::now()));
     Some(serial)
+}
+
+fn hardware_serial(device_id: &str) -> Option<String> {
+    hardware_serial_with_timeout(device_id, None)
 }
 
 /// Finds the active lease on a phone by its ID, or by its hardware serial when the lease was
@@ -557,24 +568,6 @@ fn find_lease<'a>(
                 .unwrap_or(&rec.device)
                 .eq_ignore_ascii_case(serial)
         })
-    })
-}
-
-/// Returns the store key of the active lease on `device`, or its canonical key when unleased.
-fn active_lease_key(path: &Path, device: &str) -> Result<String, CliError> {
-    let device_key = canonical_device_key(device);
-    let (leased, others) = update_lease_store(path, |store| {
-        let leased = store.leases.contains_key(&device_key);
-        Ok(((leased, !store.leases.is_empty()), false))
-    })?;
-    if leased || !others {
-        return Ok(device_key);
-    }
-    let serial = hardware_serial(device);
-    update_lease_store(path, |store| {
-        let key = find_lease(store, &device_key, serial.as_deref())
-            .map_or_else(|| device_key.clone(), |rec| rec.device_key.clone());
-        Ok((key, false))
     })
 }
 
@@ -651,6 +644,49 @@ pub fn claim_lease_at(
     acquire_lease_inner(path, req, force, "device_leased", true)
 }
 
+fn wait_or_fail_lease_conflict(
+    device: &str,
+    existing: &LeaseRecord,
+    remaining_ms: u64,
+    wait_secs: u64,
+    wait_deadline: Instant,
+    timeout_code: &'static str,
+    claim_verb: bool,
+) -> Result<(), CliError> {
+    let summary = format_holder_summary(existing, remaining_ms);
+    if wait_secs == 0 {
+        let hint = if claim_verb {
+            "pass --wait-secs <N> to wait for release/expiry, --force to replace the lease, or inspect with `phone lease status`"
+        } else {
+            "pass --wait-secs <N> to wait for release/expiry, or inspect with `phone lease status`"
+        };
+        return Err(CliError::runtime(
+            "device_leased",
+            format!("device \"{device}\" is currently leased ({summary})"),
+        )
+        .with_hint(hint));
+    }
+    let now_inst = Instant::now();
+    if now_inst >= wait_deadline {
+        let action_verb = if claim_verb { "claim" } else { "lease" };
+        let hint = if claim_verb {
+            "wait longer with --wait-secs, pass --force to take over, or check the current holder via `phone lease status`"
+        } else {
+            "wait longer with --wait-secs, or check the current holder via `phone lease status`"
+        };
+        return Err(CliError::runtime(
+            timeout_code,
+            format!(
+                "timed out after {wait_secs}s waiting to {action_verb} device \"{device}\" ({summary})"
+            ),
+        )
+        .with_hint(hint));
+    }
+    let sleep_for = WAIT_POLL_INTERVAL.min(wait_deadline.saturating_duration_since(now_inst));
+    thread::sleep(sleep_for);
+    Ok(())
+}
+
 fn acquire_lease_inner(
     path: &Path,
     req: &LeaseAcquireRequest,
@@ -675,7 +711,8 @@ fn acquire_lease_inner(
     }
 
     let device_key = canonical_device_key(&device);
-    let serial = hardware_serial(&device);
+    let mut serial = (!is_wireless_adb_id(&device)).then(|| device.clone());
+    let mut probed = serial.is_some();
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
 
     loop {
@@ -688,9 +725,14 @@ fn acquire_lease_inner(
                 if !force {
                     let remaining_ms =
                         existing.remaining_ms(now_wall, now_mono, boot_id.as_deref());
-                    return Ok((Err((existing, remaining_ms)), reaped > 0));
+                    return Ok((Err(Some((existing, remaining_ms))), reaped > 0));
+                }
+                if !probed {
+                    return Ok((Err(None), reaped > 0));
                 }
                 store.leases.remove(&existing.device_key);
+            } else if !probed {
+                return Ok((Err(None), reaped > 0));
             }
 
             let token = generate_lease_token()?;
@@ -719,42 +761,72 @@ fn acquire_lease_inner(
 
         match outcome {
             Ok(record) => return Ok(record),
-            Err((existing, remaining_ms)) => {
-                let summary = format_holder_summary(&existing, remaining_ms);
-                if wait_secs == 0 {
-                    let hint = if claim_verb {
-                        "pass --wait-secs <N> to wait for release/expiry, --force to replace the lease, or inspect with `phone lease status`"
-                    } else {
-                        "pass --wait-secs <N> to wait for release/expiry, or inspect with `phone lease status`"
-                    };
-                    return Err(CliError::runtime(
-                        "device_leased",
-                        format!("device \"{device}\" is currently leased ({summary})"),
-                    )
-                    .with_hint(hint));
-                }
-                let now_inst = Instant::now();
-                if now_inst >= wait_deadline {
-                    let action_verb = if claim_verb { "claim" } else { "lease" };
-                    let hint = if claim_verb {
-                        "wait longer with --wait-secs, pass --force to take over, or check the current holder via `phone lease status`"
-                    } else {
-                        "wait longer with --wait-secs, or check the current holder via `phone lease status`"
-                    };
-                    return Err(CliError::runtime(
-                        timeout_code,
-                        format!(
-                            "timed out after {wait_secs}s waiting to {action_verb} device \"{device}\" ({summary})"
-                        ),
-                    )
-                    .with_hint(hint));
-                }
-                let sleep_for =
-                    WAIT_POLL_INTERVAL.min(wait_deadline.saturating_duration_since(now_inst));
-                thread::sleep(sleep_for);
+            Err(None) => {
+                serial = hardware_serial(&device);
+                probed = true;
+            }
+            Err(Some((existing, remaining_ms))) => {
+                wait_or_fail_lease_conflict(
+                    &device,
+                    &existing,
+                    remaining_ms,
+                    wait_secs,
+                    wait_deadline,
+                    timeout_code,
+                    claim_verb,
+                )?;
             }
         }
     }
+}
+
+/// Resolves the store key to mutate in `renew_lease_at` / `release_lease_at`.
+///
+/// Returns `Err(None)` when an explicit wireless device missed on its direct key, other leases are
+/// active, and the caller has not probed `hardware_serial` yet.
+fn resolve_target_lease_key(
+    store: &LeaseStore,
+    explicit_key: Option<&str>,
+    raw_device: Option<&str>,
+    serial: Option<&str>,
+    probed: bool,
+    verify_token: Option<&str>,
+    token_missing_msg: &'static str,
+) -> Result<String, Option<CliError>> {
+    if let Some(key) = explicit_key {
+        let Some(existing) = find_lease(store, key, serial) else {
+            if !store.leases.is_empty() && !probed {
+                return Err(None);
+            }
+            return Err(Some(CliError::runtime(
+                "lease_not_found",
+                format!(
+                    "no active lease found for device \"{}\"",
+                    raw_device.unwrap_or(key)
+                ),
+            )));
+        };
+        if let Some(tok) = verify_token {
+            if !constant_time_eq(existing.token.as_bytes(), tok.as_bytes()) {
+                return Err(Some(CliError::runtime(
+                    "lease_mismatch",
+                    format!(
+                        "lease token does not match active lease for device \"{}\" (fencing #{})",
+                        existing.device, existing.fencing_token
+                    ),
+                )));
+            }
+        }
+        return Ok(existing.device_key.clone());
+    }
+
+    let tok = verify_token.unwrap_or("");
+    store
+        .leases
+        .iter()
+        .find(|(_, rec)| constant_time_eq(rec.token.as_bytes(), tok.as_bytes()))
+        .map(|(k, _)| k.clone())
+        .ok_or_else(|| Some(CliError::runtime("lease_not_found", token_missing_msg)))
 }
 
 /// Renews an active lease in the lease store at `path`, verifying `req.token` in constant time.
@@ -775,78 +847,67 @@ pub fn renew_lease_at(path: &Path, req: &LeaseRenewRequest) -> Result<LeaseRecor
         Some(t) => Some(validate_ttl_secs(t)?),
         None => None,
     };
-    let explicit_key = match &req.device {
-        Some(dev) => Some(active_lease_key(path, &validate_lease_device(dev)?)?),
+    let explicit_device = match &req.device {
+        Some(dev) => Some(validate_lease_device(dev)?),
         None => None,
     };
+    let explicit_key = explicit_device.as_deref().map(canonical_device_key);
+    let mut serial = explicit_device
+        .as_deref()
+        .filter(|dev| !is_wireless_adb_id(dev))
+        .map(str::to_string);
+    let mut probed = explicit_device.is_none() || serial.is_some();
 
-    let outcome = update_lease_store(path, |store| {
-        let now_wall = now_wall_ms();
-        let now_mono = now_monotonic_ms();
-        let boot_id = current_boot_id();
-        let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
+    loop {
+        let outcome = update_lease_store(path, |store| {
+            let now_wall = now_wall_ms();
+            let now_mono = now_monotonic_ms();
+            let boot_id = current_boot_id();
+            let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
 
-        let target_key = if let Some(key) = &explicit_key {
-            let Some(existing) = store.leases.get(key) else {
+            let target_key = match resolve_target_lease_key(
+                store,
+                explicit_key.as_deref(),
+                req.device.as_deref(),
+                serial.as_deref(),
+                probed,
+                Some(token),
+                "no active lease matches the provided --lease token (expired or released)",
+            ) {
+                Ok(key) => key,
+                Err(err) => return Ok((Err(err), reaped > 0)),
+            };
+
+            let Some(rec) = store.leases.get_mut(&target_key) else {
                 return Ok((
-                    Err(CliError::runtime(
+                    Err(Some(CliError::runtime(
                         "lease_not_found",
-                        format!(
-                            "no active lease found for device \"{}\"",
-                            req.device.as_deref().unwrap_or(key)
-                        ),
-                    )),
+                        "lease not found",
+                    ))),
                     reaped > 0,
                 ));
             };
-            if !constant_time_eq(existing.token.as_bytes(), token.as_bytes()) {
-                return Ok((
-                    Err(CliError::runtime(
-                        "lease_mismatch",
-                        format!(
-                            "lease token does not match active lease for device \"{}\" (fencing #{})",
-                            existing.device, existing.fencing_token
-                        ),
-                    )),
-                    reaped > 0,
-                ));
+            let ttl_secs = requested_ttl.unwrap_or(rec.ttl_secs);
+            let ttl_ms = ttl_secs.saturating_mul(1_000);
+            rec.ttl_secs = ttl_secs;
+            rec.renewed_at_ms = now_wall;
+            rec.expires_at_ms = now_wall.saturating_add(ttl_ms);
+            rec.expires_mono_ms = now_mono.map(|m| m.saturating_add(ttl_ms));
+            rec.boot_id = boot_id;
+            Ok((Ok(rec.clone()), true))
+        })?;
+
+        match outcome {
+            Ok(rec) => return Ok(rec),
+            Err(Some(err)) => return Err(err),
+            Err(None) => {
+                if let Some(dev) = explicit_device.as_deref() {
+                    serial = hardware_serial(dev);
+                }
+                probed = true;
             }
-            key.clone()
-        } else {
-            let found = store
-                .leases
-                .iter()
-                .find(|(_, rec)| constant_time_eq(rec.token.as_bytes(), token.as_bytes()))
-                .map(|(k, _)| k.clone());
-            let Some(key) = found else {
-                return Ok((
-                    Err(CliError::runtime(
-                        "lease_not_found",
-                        "no active lease matches the provided --lease token (expired or released)",
-                    )),
-                    reaped > 0,
-                ));
-            };
-            key
-        };
-
-        let Some(rec) = store.leases.get_mut(&target_key) else {
-            return Ok((
-                Err(CliError::runtime("lease_not_found", "lease not found")),
-                reaped > 0,
-            ));
-        };
-        let ttl_secs = requested_ttl.unwrap_or(rec.ttl_secs);
-        let ttl_ms = ttl_secs.saturating_mul(1_000);
-        rec.ttl_secs = ttl_secs;
-        rec.renewed_at_ms = now_wall;
-        rec.expires_at_ms = now_wall.saturating_add(ttl_ms);
-        rec.expires_mono_ms = now_mono.map(|m| m.saturating_add(ttl_ms));
-        rec.boot_id = boot_id;
-        Ok((Ok(rec.clone()), true))
-    })?;
-
-    outcome
+        }
+    }
 }
 
 /// Releases an active lease in the lease store at `path`.
@@ -859,10 +920,11 @@ pub fn renew_lease_at(path: &Path, req: &LeaseRenewRequest) -> Result<LeaseRecor
 /// Returns [`CliError`] if arguments are invalid, no matching lease exists (`lease_not_found`),
 /// or the token does not match (`lease_mismatch`).
 pub fn release_lease_at(path: &Path, req: &LeaseReleaseRequest) -> Result<LeaseRecord, CliError> {
-    let explicit_key = match &req.device {
-        Some(dev) => Some(active_lease_key(path, &validate_lease_device(dev)?)?),
+    let explicit_device = match &req.device {
+        Some(dev) => Some(validate_lease_device(dev)?),
         None => None,
     };
+    let explicit_key = explicit_device.as_deref().map(canonical_device_key);
     let token_opt = req
         .token
         .as_deref()
@@ -883,70 +945,56 @@ pub fn release_lease_at(path: &Path, req: &LeaseReleaseRequest) -> Result<LeaseR
         ));
     }
 
-    let outcome = update_lease_store(path, |store| {
-        let now_wall = now_wall_ms();
-        let now_mono = now_monotonic_ms();
-        let boot_id = current_boot_id();
-        let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
+    let mut serial = explicit_device
+        .as_deref()
+        .filter(|dev| !is_wireless_adb_id(dev))
+        .map(str::to_string);
+    let mut probed = explicit_device.is_none() || serial.is_some();
+    let verify_token = if req.force { None } else { token_opt };
 
-        let target_key = if let Some(key) = &explicit_key {
-            let Some(existing) = store.leases.get(key) else {
+    loop {
+        let outcome = update_lease_store(path, |store| {
+            let now_wall = now_wall_ms();
+            let now_mono = now_monotonic_ms();
+            let boot_id = current_boot_id();
+            let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
+
+            let target_key = match resolve_target_lease_key(
+                store,
+                explicit_key.as_deref(),
+                req.device.as_deref(),
+                serial.as_deref(),
+                probed,
+                verify_token,
+                "no active lease matches the provided --lease token (already expired or released)",
+            ) {
+                Ok(key) => key,
+                Err(err) => return Ok((Err(err), reaped > 0)),
+            };
+
+            let Some(removed) = store.leases.remove(&target_key) else {
                 return Ok((
-                    Err(CliError::runtime(
+                    Err(Some(CliError::runtime(
                         "lease_not_found",
-                        format!(
-                            "no active lease found for device \"{}\"",
-                            req.device.as_deref().unwrap_or(key)
-                        ),
-                    )),
+                        "lease not found",
+                    ))),
                     reaped > 0,
                 ));
             };
-            if !req.force {
-                let tok = token_opt.unwrap_or("");
-                if !constant_time_eq(existing.token.as_bytes(), tok.as_bytes()) {
-                    return Ok((
-                        Err(CliError::runtime(
-                            "lease_mismatch",
-                            format!(
-                                "lease token does not match active lease for device \"{}\" (fencing #{})",
-                                existing.device, existing.fencing_token
-                            ),
-                        )),
-                        reaped > 0,
-                    ));
+            Ok((Ok(removed), true))
+        })?;
+
+        match outcome {
+            Ok(rec) => return Ok(rec),
+            Err(Some(err)) => return Err(err),
+            Err(None) => {
+                if let Some(dev) = explicit_device.as_deref() {
+                    serial = hardware_serial(dev);
                 }
+                probed = true;
             }
-            key.clone()
-        } else {
-            let tok = token_opt.unwrap_or("");
-            let found = store
-                .leases
-                .iter()
-                .find(|(_, rec)| constant_time_eq(rec.token.as_bytes(), tok.as_bytes()))
-                .map(|(k, _)| k.clone());
-            let Some(key) = found else {
-                return Ok((
-                    Err(CliError::runtime(
-                        "lease_not_found",
-                        "no active lease matches the provided --lease token (already expired or released)",
-                    )),
-                    reaped > 0,
-                ));
-            };
-            key
-        };
-
-        let Some(removed) = store.leases.remove(&target_key) else {
-            return Ok((
-                Err(CliError::runtime("lease_not_found", "lease not found")),
-                reaped > 0,
-            ));
-        };
-        Ok((Ok(removed), true))
-    })?;
-
-    outcome
+        }
+    }
 }
 
 /// Inspects active leases in `path` after automatically reaping expired and dead-PID leases.
@@ -959,22 +1007,37 @@ pub fn lease_status_at(path: &Path, device: Option<&str>) -> Result<LeaseStatusR
         Some(raw) => Some(validate_lease_device(raw)?),
         None => None,
     };
-    let filter_key = match &queried_device {
-        Some(dev) => Some(active_lease_key(path, dev)?),
-        None => None,
-    };
+    let device_key = queried_device.as_deref().map(canonical_device_key);
+    let mut serial = queried_device
+        .as_deref()
+        .filter(|dev| !is_wireless_adb_id(dev))
+        .map(str::to_string);
+    let mut probed = queried_device.is_none() || serial.is_some();
 
-    let (leases, reaped) = update_lease_store(path, |store| {
-        let now_wall = now_wall_ms();
-        let now_mono = now_monotonic_ms();
-        let boot_id = current_boot_id();
-        let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
-        let active: Vec<LeaseRecord> = match &filter_key {
-            Some(key) => store.leases.get(key).cloned().into_iter().collect(),
-            None => store.leases.values().cloned().collect(),
-        };
-        Ok(((active, reaped), reaped > 0))
-    })?;
+    let (leases, reaped) = loop {
+        let (active, reaped, others) = update_lease_store(path, |store| {
+            let now_wall = now_wall_ms();
+            let now_mono = now_monotonic_ms();
+            let boot_id = current_boot_id();
+            let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
+            let active: Vec<LeaseRecord> = match &device_key {
+                Some(key) => find_lease(store, key, serial.as_deref())
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+                None => store.leases.values().cloned().collect(),
+            };
+            Ok(((active, reaped, !store.leases.is_empty()), reaped > 0))
+        })?;
+        if active.is_empty() && others && !probed {
+            if let Some(dev) = queried_device.as_deref() {
+                serial = hardware_serial(dev);
+            }
+            probed = true;
+            continue;
+        }
+        break (active, reaped);
+    };
 
     Ok(LeaseStatusReport {
         queried_device,
@@ -1099,9 +1162,10 @@ fn enforce_device_lease_inner(
                 Ok(((found, !store.leases.is_empty()), reaped > 0))
             })?;
         // Ask the phone for its serial only when another lease could be on the same phone, and
-        // never while holding the store lock.
+        // never while holding the store lock. Bound the probe by any caller hard_deadline.
         if existing_opt.is_none() && others && !probed {
-            serial = hardware_serial(trimmed_dev);
+            let budget = hard_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+            serial = hardware_serial_with_timeout(trimmed_dev, budget);
             probed = true;
             continue;
         }

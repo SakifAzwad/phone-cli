@@ -115,3 +115,27 @@ fn lease_does_not_cover_another_phone() {
     let claim = phone(home, &["claim", OTHER_PHONE, "--holder", "agent-b"]);
     assert_eq!(claim["ok"], true);
 }
+
+#[test]
+fn non_forced_claim_on_leased_wireless_key_skips_adb_probe() {
+    let tmp = fake_adb_home();
+    let home = tmp.path();
+    let first = phone(home, &["claim", WIFI, "--holder", "agent-a"]);
+    assert_eq!(first["ok"], true);
+
+    let probe_marker = home.join("adb_probed");
+    let strict_adb = format!(
+        "#!/bin/sh\ncase \"$*\" in\n  *\"getprop ro.serialno\") echo probed > \"{}\"; echo HW1 ;;\n  devices*) echo \"List of devices attached\"; echo \"{WIFI} device\" ;;\nesac\n",
+        probe_marker.display()
+    );
+    let adb = home.join("adb");
+    std::fs::write(&adb, strict_adb).expect("write strict fake adb");
+    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let second = phone(home, &["claim", WIFI, "--holder", "agent-b"]);
+    assert_eq!(second["code"], "device_leased");
+    assert!(
+        !probe_marker.exists(),
+        "non-forced claim on already-leased direct wireless key should reject without probing adb"
+    );
+}

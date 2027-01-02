@@ -27947,6 +27947,9 @@ fn claim_wait_timeout_force_and_shared_lease_store_behavior() {
     .expect("release forced claim");
     assert_eq!(released.fencing_token, 2);
 
+    let _env_guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _guard = ScopedEnvVar::set(LEASES_FILE_ENV, store_path.to_str().expect("utf8 path"));
     let md_global = GlobalOptions {
         format: OutputFormat::Markdown,
