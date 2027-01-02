@@ -654,7 +654,8 @@ fn is_horizontal_only_scroll_class(lower: &str) -> bool {
 }
 
 fn is_vertical_only_scroll_class(lower: &str) -> bool {
-    if (lower.contains("scrollview") && !lower.contains("horizontal"))
+    if lower.contains("nestedscrollview")
+        || (lower.contains('.') && lower.contains("scrollview") && !lower.contains("horizontal"))
         || lower.contains("listview")
         || lower.contains("tableview")
     {

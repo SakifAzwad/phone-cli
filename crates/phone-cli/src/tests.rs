@@ -1476,6 +1476,29 @@ fn horizontal_scroll_clamps_wide_horizontal_scroll_view_and_skips_narrow_or_vert
         assert_eq!(out.json["scroll_container"], json!([300, 567, 780, 84]));
     }
 
+    for ios_class in ["XCUIElementTypeScrollView", "ScrollView"] {
+        let ios_carousel = SnapshotScreen {
+            seq: 1,
+            size: Some(ScreenSize::new(390, 844)),
+            app: Some("com.example.ios".to_string()),
+            elements: vec![mock_scrollable_element(
+                [120, 260, 270, 180],
+                ios_class,
+                None,
+            )],
+            formatted: Some(format!("<{ios_class} />")),
+        };
+        for direction in [Direction::Right, Direction::Left] {
+            let mut engine = engine_with_cached_snapshot(ios_carousel.clone());
+            let out = execute_engine_scroll(&mut engine, direction, 0.6).expect("scroll");
+            assert_eq!(
+                out.json["scroll_container"],
+                json!([120, 260, 270, 180]),
+                "{ios_class} ({direction:?}) must remain eligible for horizontal scroll clamping"
+            );
+        }
+    }
+
     let skipped = [
         mock_scrollable_element(
             [460, 800, 160, 800],
@@ -1483,7 +1506,13 @@ fn horizontal_scroll_clamps_wide_horizontal_scroll_view_and_skips_narrow_or_vert
             None,
         ),
         mock_scrollable_element([300, 800, 780, 800], "android.widget.ScrollView", None),
+        mock_scrollable_element(
+            [300, 800, 780, 800],
+            "androidx.core.widget.NestedScrollView",
+            None,
+        ),
         mock_scrollable_element([300, 800, 780, 800], "android.widget.ListView", None),
+        mock_scrollable_element([120, 260, 270, 180], "XCUIElementTypeTable", None),
     ];
     for element in skipped {
         let snapshot = SnapshotScreen {
