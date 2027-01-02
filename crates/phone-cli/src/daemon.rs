@@ -4149,6 +4149,11 @@ fn parse_legacy_snapshot_json(
             selected: item.get("selected").and_then(Value::as_bool),
             disabled: item.get("disabled").and_then(Value::as_bool),
             focused: item.get("focused").and_then(Value::as_bool),
+            password: item.get("password").and_then(Value::as_bool),
+            hint: item
+                .get("hint")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
             clickable: false,
         });
     }
@@ -4485,6 +4490,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn daemon_snapshot_wire_omits_raw_screen_by_default_and_roundtrips_clickable_flags() {
         let normal_op = DaemonOpWire::Snapshot {
             interactive: true,
@@ -4556,6 +4562,8 @@ mod tests {
                     selected: None,
                     disabled: None,
                     focused: None,
+                    password: None,
+                    hint: None,
                     clickable: false,
                 },
                 InteractElement {
@@ -4571,6 +4579,8 @@ mod tests {
                     selected: Some(true),
                     disabled: None,
                     focused: None,
+                    password: None,
+                    hint: None,
                     clickable: true,
                 },
             ],
