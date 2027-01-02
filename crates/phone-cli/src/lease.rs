@@ -7,21 +7,24 @@
 //! non-system ancestors and target files, assigns strictly monotonic fencing tokens alongside
 //! 256-bit random lease tokens, and automatically reaps expired leases and dead-PID owners.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lusor_drivers::adb::{find_adb_executable, is_adb_mdns_tls_serial, AdbClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::{resolve_auto_local_device_id, resolve_local_device_id};
 use crate::cli::{GlobalOptions, LeaseAction, OutputFormat};
 use crate::device_aliases::{canonical_device_key, load_default_device_registry_best_effort};
+use crate::direct_adb::{direct_adb_env_enabled, is_wireless_adb_target};
 use crate::live::{constant_time_eq, generate_csrf_token};
 use crate::output::{CliError, CommandOutput};
 
@@ -47,6 +50,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STORE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a probed hardware serial is reused, because a Wi-Fi address can move to another phone.
+const HARDWARE_SERIAL_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static HARDWARE_SERIALS: Mutex<BTreeMap<String, (String, Instant)>> = Mutex::new(BTreeMap::new());
+static DIRECT_ADB_DEVICES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 const fn default_version() -> u32 {
     LEASES_FILE_VERSION
@@ -60,6 +68,10 @@ pub struct LeaseRecord {
     pub device: String,
     /// Canonical key matching `canonical_device_key(&device)`.
     pub device_key: String,
+    /// Android hardware serial (`ro.serialno`) behind a Wi-Fi `adb` address, so the lease still
+    /// covers the phone when it is reached over USB or another address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_serial: Option<String>,
     /// Opaque 256-bit random lease token (`lease_<64hex>`).
     pub token: String,
     /// Strictly monotonic cross-acquisition fencing token (`1, 2, 3, ...`).
@@ -477,6 +489,95 @@ const fn current_boot_id() -> Option<String> {
     None
 }
 
+fn is_wireless_adb_id(device_id: &str) -> bool {
+    is_adb_mdns_tls_serial(device_id) || is_wireless_adb_target(device_id)
+}
+
+/// Returns `false` for placeholder serials that several devices share.
+fn is_unique_hardware_serial(serial: &str) -> bool {
+    !serial.eq_ignore_ascii_case("0123456789ABCDEF")
+        && !serial.to_ascii_uppercase().starts_with("EMULATOR")
+}
+
+/// Keeps lease checks from starting an external `adb` server for a `--direct-adb` device.
+fn note_direct_adb_device(device_id: &str) {
+    DIRECT_ADB_DEVICES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(device_id.trim().to_string());
+}
+
+/// Returns the serial that stays the same however the phone is connected.
+///
+/// A Wi-Fi `adb` address is asked for its `ro.serialno`. Any other ID is returned as is, because
+/// the USB ID of an Android phone is that same serial.
+fn hardware_serial(device_id: &str) -> Option<String> {
+    if !is_wireless_adb_id(device_id) {
+        return Some(device_id.to_string());
+    }
+    let cached = HARDWARE_SERIALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(device_id)
+        .filter(|(_, at)| at.elapsed() < HARDWARE_SERIAL_CACHE_TTL)
+        .map(|(serial, _)| serial.clone());
+    if cached.is_some() {
+        return cached;
+    }
+    let direct = direct_adb_env_enabled()
+        || DIRECT_ADB_DEVICES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(device_id);
+    if direct || find_adb_executable().is_none() {
+        return None;
+    }
+    let serial = AdbClient::new(device_id)
+        .probe_hardware_serial()
+        .filter(|serial| is_unique_hardware_serial(serial))?;
+    HARDWARE_SERIALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(device_id.to_string(), (serial.clone(), Instant::now()));
+    Some(serial)
+}
+
+/// Finds the active lease on a phone by its ID, or by its hardware serial when the lease was
+/// taken through another connection to the same phone.
+fn find_lease<'a>(
+    store: &'a LeaseStore,
+    device_key: &str,
+    serial: Option<&str>,
+) -> Option<&'a LeaseRecord> {
+    store.leases.get(device_key).or_else(|| {
+        let serial = serial?;
+        store.leases.values().find(|rec| {
+            rec.hardware_serial
+                .as_deref()
+                .unwrap_or(&rec.device)
+                .eq_ignore_ascii_case(serial)
+        })
+    })
+}
+
+/// Returns the store key of the active lease on `device`, or its canonical key when unleased.
+fn active_lease_key(path: &Path, device: &str) -> Result<String, CliError> {
+    let device_key = canonical_device_key(device);
+    let (leased, others) = update_lease_store(path, |store| {
+        let leased = store.leases.contains_key(&device_key);
+        Ok(((leased, !store.leases.is_empty()), false))
+    })?;
+    if leased || !others {
+        return Ok(device_key);
+    }
+    let serial = hardware_serial(device);
+    update_lease_store(path, |store| {
+        let key = find_lease(store, &device_key, serial.as_deref())
+            .map_or_else(|| device_key.clone(), |rec| rec.device_key.clone());
+        Ok((key, false))
+    })
+}
+
 fn reap_stale_leases(
     store: &mut LeaseStore,
     now_wall: u64,
@@ -574,6 +675,7 @@ fn acquire_lease_inner(
     }
 
     let device_key = canonical_device_key(&device);
+    let serial = hardware_serial(&device);
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
 
     loop {
@@ -582,12 +684,13 @@ fn acquire_lease_inner(
             let now_mono = now_monotonic_ms();
             let boot_id = current_boot_id();
             let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
-            if !force {
-                if let Some(existing) = store.leases.get(&device_key) {
+            if let Some(existing) = find_lease(store, &device_key, serial.as_deref()).cloned() {
+                if !force {
                     let remaining_ms =
                         existing.remaining_ms(now_wall, now_mono, boot_id.as_deref());
-                    return Ok((Err((existing.clone(), remaining_ms)), reaped > 0));
+                    return Ok((Err((existing, remaining_ms)), reaped > 0));
                 }
+                store.leases.remove(&existing.device_key);
             }
 
             let token = generate_lease_token()?;
@@ -597,6 +700,7 @@ fn acquire_lease_inner(
             let record = LeaseRecord {
                 device: device.clone(),
                 device_key: device_key.clone(),
+                hardware_serial: serial.clone().filter(|_| is_wireless_adb_id(&device)),
                 token,
                 fencing_token,
                 holder: holder.clone(),
@@ -672,7 +776,7 @@ pub fn renew_lease_at(path: &Path, req: &LeaseRenewRequest) -> Result<LeaseRecor
         None => None,
     };
     let explicit_key = match &req.device {
-        Some(dev) => Some(canonical_device_key(&validate_lease_device(dev)?)),
+        Some(dev) => Some(active_lease_key(path, &validate_lease_device(dev)?)?),
         None => None,
     };
 
@@ -756,7 +860,7 @@ pub fn renew_lease_at(path: &Path, req: &LeaseRenewRequest) -> Result<LeaseRecor
 /// or the token does not match (`lease_mismatch`).
 pub fn release_lease_at(path: &Path, req: &LeaseReleaseRequest) -> Result<LeaseRecord, CliError> {
     let explicit_key = match &req.device {
-        Some(dev) => Some(canonical_device_key(&validate_lease_device(dev)?)),
+        Some(dev) => Some(active_lease_key(path, &validate_lease_device(dev)?)?),
         None => None,
     };
     let token_opt = req
@@ -855,7 +959,10 @@ pub fn lease_status_at(path: &Path, device: Option<&str>) -> Result<LeaseStatusR
         Some(raw) => Some(validate_lease_device(raw)?),
         None => None,
     };
-    let filter_key = queried_device.as_deref().map(canonical_device_key);
+    let filter_key = match &queried_device {
+        Some(dev) => Some(active_lease_key(path, dev)?),
+        None => None,
+    };
 
     let (leases, reaped) = update_lease_store(path, |store| {
         let now_wall = now_wall_ms();
@@ -969,23 +1076,35 @@ fn enforce_device_lease_inner(
         Some(dl) => (Instant::now() + Duration::from_secs(wait_secs)).min(dl),
         None => Instant::now() + Duration::from_secs(wait_secs),
     };
+    let mut serial = (!is_wireless_adb_id(trimmed_dev)).then(|| trimmed_dev.to_string());
+    let mut probed = serial.is_some();
 
     loop {
         let lock_timeout = match hard_deadline {
             Some(dl) => lock_timeout_cap.min(dl.saturating_duration_since(Instant::now())),
             None => lock_timeout_cap,
         };
-        let existing_opt = update_lease_store_with_timeout(path, lock_timeout, |store| {
-            let now_wall = now_wall_ms();
-            let now_mono = now_monotonic_ms();
-            let boot_id = current_boot_id();
-            let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
-            let found = store.leases.get(&device_key).cloned().map(|rec| {
-                let rem = rec.remaining_ms(now_wall, now_mono, boot_id.as_deref());
-                (rec, rem)
-            });
-            Ok((found, reaped > 0))
-        })?;
+        let (existing_opt, others) =
+            update_lease_store_with_timeout(path, lock_timeout, |store| {
+                let now_wall = now_wall_ms();
+                let now_mono = now_monotonic_ms();
+                let boot_id = current_boot_id();
+                let reaped = reap_stale_leases(store, now_wall, now_mono, boot_id.as_deref());
+                let found = find_lease(store, &device_key, serial.as_deref())
+                    .cloned()
+                    .map(|rec| {
+                        let rem = rec.remaining_ms(now_wall, now_mono, boot_id.as_deref());
+                        (rec, rem)
+                    });
+                Ok(((found, !store.leases.is_empty()), reaped > 0))
+            })?;
+        // Ask the phone for its serial only when another lease could be on the same phone, and
+        // never while holding the store lock.
+        if existing_opt.is_none() && others && !probed {
+            serial = hardware_serial(trimmed_dev);
+            probed = true;
+            continue;
+        }
 
         match (existing_opt, provided) {
             (None, None) => return Ok(()),
@@ -1083,6 +1202,9 @@ pub fn enforce_default_device_lease(
     global: &GlobalOptions,
 ) -> Result<(), CliError> {
     let resolved_id = resolve_device_id_for_lease_best_effort(device_query);
+    if global.direct_adb {
+        note_direct_adb_device(&resolved_id);
+    }
     enforce_device_lease_at(
         &default_leases_file(),
         &resolved_id,
@@ -1103,6 +1225,9 @@ pub fn enforce_default_device_lease_bounded(
     deadline: Instant,
 ) -> Result<(), CliError> {
     let resolved_id = resolve_device_id_for_lease_best_effort(device_query);
+    if global.direct_adb {
+        note_direct_adb_device(&resolved_id);
+    }
     enforce_device_lease_bounded_at(
         &default_leases_file(),
         &resolved_id,
@@ -1143,6 +1268,9 @@ pub fn precheck_explicit_device_lease(global: &GlobalOptions) -> Result<Option<S
         return Ok(None);
     };
     let (resolved_id, from_stored_alias) = resolve_device_id_and_alias_flag(raw);
+    if global.direct_adb {
+        note_direct_adb_device(&resolved_id);
+    }
     precheck_device_lease_at(
         &default_leases_file(),
         &resolved_id,
@@ -1225,17 +1353,18 @@ fn resolve_cli_lease_device(
     if let Some(raw) = raw_opt {
         let validated = validate_lease_device(&raw)?;
         let registry = load_default_device_registry_best_effort();
-        if let Some(entry) = registry.resolve_alias(&validated) {
-            return Ok(Some(entry.id.clone()));
+        let resolved = match registry.resolve_alias(&validated) {
+            Some(entry) => entry.id.clone(),
+            None if global.cloud => validated,
+            None => resolve_local_device_id(&validated, global.platform)
+                .ok()
+                .filter(|resolved| !resolved.trim().is_empty())
+                .unwrap_or(validated),
+        };
+        if global.direct_adb {
+            note_direct_adb_device(&resolved);
         }
-        if !global.cloud {
-            if let Ok(resolved) = resolve_local_device_id(&validated, global.platform) {
-                if !resolved.trim().is_empty() {
-                    return Ok(Some(resolved));
-                }
-            }
-        }
-        return Ok(Some(validated));
+        return Ok(Some(resolved));
     }
 
     if !required {

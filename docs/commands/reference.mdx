@@ -480,7 +480,7 @@ phone release emulator-5554 --token "$LEASE_TOKEN"
 
 ### `phone lease <acquire|renew|release|status>`
 
-Coordinates exclusive per-device TTL leases across concurrent agents or processes using OS advisory file locking (`File::try_lock()`) and atomic `0600` updates to `~/.phone-cli/leases.json` (`PHONE_CLI_LEASES_FILE`). Assigns monotonic fencing tokens and 256-bit `lease_<hex>` tokens, and automatically reaps expired leases and dead owner PIDs.
+Coordinates exclusive per-device TTL leases across concurrent agents or processes using OS advisory file locking (`File::try_lock()`) and atomic `0600` updates to `~/.phone-cli/leases.json` (`PHONE_CLI_LEASES_FILE`). Assigns monotonic fencing tokens and 256-bit `lease_<hex>` tokens, and automatically reaps expired leases and dead owner PIDs. With `adb`, an Android lease covers the phone itself, so it still applies when the phone is reached over USB, a new Wi-Fi port, or its mDNS name.
 
 | Subcommand | Usage | Description |
 | --- | --- | --- |
