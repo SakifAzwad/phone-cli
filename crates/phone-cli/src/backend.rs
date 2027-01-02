@@ -24,7 +24,8 @@ use lusor_drivers::humanize::{
 use lusor_drivers::interact::{
     check_fill, is_android_ime_element, is_chrome_or_ime_only_screen, run_guarded_host_swipe_catch,
     FillCheck, FillCheckTarget, FillDispatch, Frame, InteractBackend, InteractElement,
-    InteractEngine, InteractError, Point, RawScreen, ResolvedTarget, SnapshotScreen, Target,
+    InteractEngine, InteractError, Point, RawScreen, ResolvedTarget, SnapshotScreen, TapFocus,
+    Target,
 };
 use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
 use lusor_drivers::wda::{format_rect, WdaStatus};
@@ -1249,6 +1250,25 @@ impl InteractBackend for LocalAdbBackend {
             return Err("missing Android client".to_string());
         };
         client.tap(point.x, point.y).map_err(|e| e.to_string())
+    }
+
+    fn tap_text_field(&mut self, point: Point, humanize: bool) -> Result<Option<TapFocus>, String> {
+        if point.x < 0 || point.y < 0 {
+            return Ok(None);
+        }
+        let Some(dex) = self.ensure_dex() else {
+            return Ok(None);
+        };
+        if humanize && !dex.supports_humanize() {
+            return Ok(None);
+        }
+        match dex.tap_awaiting_focus(point.x, point.y, humanize) {
+            Ok(focus) => Ok(Some(focus)),
+            Err(err) => {
+                self.handle_dex_mutation_err("tap", &err)?;
+                Ok(None)
+            }
+        }
     }
 
     fn tap_humanized(
@@ -5272,6 +5292,11 @@ impl InteractBackend for LocalEngineBackend {
         self.inner.tap(point)
     }
 
+    fn tap_text_field(&mut self, point: Point, humanize: bool) -> Result<Option<TapFocus>, String> {
+        self.check_active_lease()?;
+        self.inner.tap_text_field(point, humanize)
+    }
+
     fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
         self.check_active_lease()?;
         self.inner.tap_with_hold(point, hold_ms)
@@ -5632,6 +5657,16 @@ impl InteractBackend for BoxedLocalBackend {
             Self::Vphone(b) => b.tap(point),
             Self::X86sim(b) => b.tap(point),
             Self::MacOs(b) => b.tap(point),
+        }
+    }
+
+    fn tap_text_field(&mut self, point: Point, humanize: bool) -> Result<Option<TapFocus>, String> {
+        match self {
+            Self::Android(b) => b.tap_text_field(point, humanize),
+            Self::Ios(b) => b.tap_text_field(point, humanize),
+            Self::Vphone(b) => b.tap_text_field(point, humanize),
+            Self::X86sim(b) => b.tap_text_field(point, humanize),
+            Self::MacOs(b) => b.tap_text_field(point, humanize),
         }
     }
 
@@ -5997,6 +6032,24 @@ pub fn map_interact_error(err: InteractError) -> CliError {
             }
         }
         InteractError::InvalidFrame(msg) => CliError::runtime("invalid_frame", msg),
+        InteractError::FocusKept(frame) => {
+            let holder = match frame {
+                Some([x, y, w, h]) if w > 0 && h > 0 => {
+                    format!("the field at [{x}, {y}, {w}, {h}]")
+                }
+                Some(_) => "a field that is off screen".to_string(),
+                None => "another field".to_string(),
+            };
+            CliError::runtime(
+                "not_focused",
+                format!(
+                    "the tap did not move input focus to the target; {holder} kept it, so nothing was typed or cleared"
+                ),
+            )
+            .with_hint(
+                "A tap that lands while a list still settles after a scroll only stops the list. Run the same command again. To type into the field that has focus, run `phone type` with no target.",
+            )
+        }
         InteractError::Unsupported(msg) => CliError::bad_request("unsupported", msg),
         InteractError::Driver(msg) => map_ios_driver_error("driver_error", msg),
     }
@@ -6337,10 +6390,11 @@ fn execute_engine_type_with_point<B: InteractBackend>(
     let mut verified: Option<TypeVerification> = None;
 
     if let Some(target) = &spec.target {
-        let dispatch = if humanize {
-            engine.fill_humanized(target, &spec.text, spec.clear)
-        } else {
-            engine.fill(target, &spec.text, spec.clear)
+        let dispatch = match (humanize, spec.verify) {
+            (true, true) => engine.fill_humanized_with_focus_check(target, &spec.text, spec.clear),
+            (true, false) => engine.fill_humanized(target, &spec.text, spec.clear),
+            (false, true) => engine.fill_with_focus_check(target, &spec.text, spec.clear),
+            (false, false) => engine.fill(target, &spec.text, spec.clear),
         }
         .map_err(map_interact_error)?;
         let resolved = match dispatch {
