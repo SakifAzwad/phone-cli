@@ -642,9 +642,10 @@ function extractArchive(archivePath, destDir, ext) {
 }
 
 async function ensureDownloadedBinary(target) {
-  const cacheRoot =
+  const cacheRoot = path.resolve(
     process.env.PHONE_CLI_CACHE_DIR ||
-    path.join(os.homedir(), ".phone-cli", "bin", VERSION, target.key);
+      path.join(os.homedir(), ".phone-cli", "bin", VERSION, target.key),
+  );
   const cachedBin = path.join(cacheRoot, target.bin);
   if (fileExists(cachedBin)) {
     return cachedBin;
