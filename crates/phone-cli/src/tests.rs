@@ -21854,7 +21854,7 @@ mod daemon_and_android_dex_tests {
         let log = dir.path().join("adb.log");
         let stub = dir.path().join("stub-adb.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{log}\"\ncase \"$*\" in\n  *\"deviceidle get screen\"*) printf '{screen}\\n' ;;\n  *\"uiautomator dump --windows\"*) printf '%s' '{dump}' ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{log}\"\ncase \"$*\" in\n  *\"deviceidle get screen\"*) printf '{screen}\\n' ;;\n  *\"uiautomator dump\"*) printf '%s' '{dump}' ;;\nesac\nexit 0\n",
             log = log.display()
         );
         std::fs::write(&stub, script).expect("write stub adb");
