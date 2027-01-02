@@ -205,6 +205,10 @@ fn degraded_retry_allowed(
         && soft_deadline.is_none_or(|at| at > now + QUIET)
 }
 
+fn effective_retry_deadline(retry_deadline: Instant, soft_deadline: Option<Instant>) -> Instant {
+    soft_deadline.map_or(retry_deadline, |sd| sd.min(retry_deadline))
+}
+
 async fn open(tcp: &mut AdapterHandle, hs: &RsdHandshake) -> Result<AxLive> {
     let port = hs
         .services
@@ -634,10 +638,8 @@ impl AxReader {
         {
             retries += 1;
             tokio::time::sleep(QUIET).await;
-            let Ok(next) = self
-                .read_round(tcp, hs, None, superseded, soft_deadline)
-                .await
-            else {
+            let retry_soft = Some(effective_retry_deadline(retry_deadline, soft_deadline));
+            let Ok(next) = self.read_round(tcp, hs, None, superseded, retry_soft).await else {
                 break;
             };
             round = next;
@@ -645,14 +647,14 @@ impl AxReader {
             degraded = axstate::is_degraded(&decoded);
         }
         let t1 = Instant::now();
-        let rendered_degraded = axstate::render(&decoded);
-        let (els, retained) = if degraded {
+        let rendered_current = axstate::render(&decoded);
+        let (r, retained) = if degraded {
             let reuse = self.last_healthy.as_ref().filter(|prev| {
                 cache_fits(
                     prev,
                     self.epoch,
-                    rendered_degraded.app_pid,
-                    rendered_degraded.screen,
+                    rendered_current.app_pid,
+                    rendered_current.screen,
                     self.last_input,
                     Instant::now(),
                 )
@@ -661,27 +663,28 @@ impl AxReader {
                 log::warn!(
                     "AX degraded round after {retries} retries; reusing cached healthy snapshot"
                 );
-                (prev.els.clone(), true)
+                (axstate::render(&prev.els), true)
             } else {
                 log::warn!(
                     "AX degraded round after {retries} retries; no valid cached healthy snapshot"
                 );
-                (decoded, false)
+                (rendered_current, false)
             }
         } else {
+            let app_pid = rendered_current.app_pid;
+            let screen = rendered_current.screen;
             self.last_healthy = Some(CachedHealthy {
-                els: decoded.clone(),
+                els: decoded,
                 at: Instant::now(),
                 epoch: self.epoch,
-                app_pid: rendered_degraded.app_pid,
-                screen: rendered_degraded.screen,
+                app_pid,
+                screen,
             });
-            (decoded, false)
+            (rendered_current, false)
         };
         if saw_degraded && !degraded {
             log::warn!("AX degraded round recovered after {retries} retries");
         }
-        let r = axstate::render(&els);
         let (rounds, dropped) = self
             .live
             .as_ref()
@@ -829,5 +832,10 @@ mod tests {
         ));
         assert!(!degraded_retry_allowed(0, deadline, deadline, None));
         assert!(!degraded_retry_allowed(0, now, deadline, Some(now + QUIET)));
+        assert_eq!(effective_retry_deadline(deadline, None), deadline);
+        let earlier = now + Duration::from_secs(1);
+        assert_eq!(effective_retry_deadline(deadline, Some(earlier)), earlier);
+        let later = deadline + Duration::from_secs(10);
+        assert_eq!(effective_retry_deadline(deadline, Some(later)), deadline);
     }
 }

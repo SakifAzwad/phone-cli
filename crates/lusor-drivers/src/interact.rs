@@ -122,16 +122,23 @@ impl InteractElement {
 
     /// Returns `true` when this is a text field with text in it that a new entry should follow.
     ///
-    /// Android reports a hint as the field's text, so an empty Android field can match too.
-    /// iPhone password fields never match, because their text cannot be read.
+    /// Skips Android `EditText` nodes whose `text` matches a reported `hint` (an empty field whose
+    /// placeholder was surfaced in `text`). iPhone password fields never match, because their text
+    /// cannot be read.
     #[must_use]
     pub fn is_filled_text_field(&self) -> bool {
-        let text = match self.class.as_str() {
-            "TextField" | "TextView" | "SearchField" => &self.value,
-            class if class.ends_with("EditText") => &self.text,
-            _ => return false,
-        };
-        text.as_deref().is_some_and(|text| !text.is_empty())
+        match self.class.as_str() {
+            "TextField" | "TextView" | "SearchField" => {
+                self.value.as_deref().is_some_and(|text| !text.is_empty())
+            }
+            class if class.ends_with("EditText") => {
+                let Some(text) = self.text.as_deref().filter(|text| !text.is_empty()) else {
+                    return false;
+                };
+                self.hint.as_deref() != Some(text)
+            }
+            _ => false,
+        }
     }
 
     /// Returns `true` when this element behaves as a slider or seekbar.
@@ -4563,6 +4570,18 @@ mod tests {
         assert_eq!(
             fill(Platform::Ios, &empty_ios, false, true),
             [tap(), typed(false)]
+        );
+        let mut android_hint_only = field("android.widget.EditText", "Search", None);
+        android_hint_only.hint = Some("Search".to_string());
+        assert_eq!(
+            fill(Platform::Android, &android_hint_only, false, false),
+            [tap(), typed(false)]
+        );
+        let mut android_filled_with_hint = field("android.widget.EditText", "Dinner at 7", None);
+        android_filled_with_hint.hint = Some("Message".to_string());
+        assert_eq!(
+            fill(Platform::Android, &android_filled_with_hint, false, false),
+            [tap(), Call::MoveCaretToEnd(frame), typed(false)]
         );
 
         let fill_humanized = |platform, el: &InteractElement, clear, one_step| {
