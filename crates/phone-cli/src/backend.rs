@@ -51,7 +51,8 @@ use crate::device_aliases::{
     ResolvableDevice,
 };
 use crate::direct_adb::{
-    direct_adb_env_enabled, is_wireless_adb_target, list_usb_devices as list_direct_adb_usb,
+    direct_adb_env_enabled, is_wireless_adb_target,
+    list_usb_devices_without_endpoint_probe as list_direct_adb_usb,
     pair_wireless as direct_adb_pair_wireless, probe_direct_adb_doctor, probe_usb_readiness,
     AdbKeyPair, DirectAdbError, DirectAdbSession, DirectUsbAdbDevice, DirectUsbReadiness,
 };
